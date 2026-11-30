@@ -8,7 +8,7 @@ Thank you for your interest in contributing to Chen Pilot! We're building the mo
 2.  **Environment Setup**:
     - Install Node.js 22.13+ for the repository development toolchain (the application runtime supports Node.js 18+).
     - Install `pnpm` (`npm install -g pnpm`).
-    - Run `pnpm install`.
+    - Run `pnpm install --frozen-lockfile`.
     - Copy `.env.example` to `.env` and configure your keys. [docs/ENVIRONMENT_VARIABLES.md](docs/ENVIRONMENT_VARIABLES.md) lists every variable, its owner, whether it is required, its default, and whether it is secret.
     - Run `npm run preflight` (see [Local environment preflight](#local-environment-preflight)).
 3.  **Run Locally**:
@@ -39,6 +39,13 @@ Options: `--env-file <path>` (repeatable) reads other files instead of `.env.loc
 - Do not use `npm ci` or `npm install` for the workspace. npm does not read `pnpm-lock.yaml`. Some older CI jobs still install with npm from `package-lock.json`, and that lockfile is kept only for them.
 - If you change dependencies, run `pnpm install` (without `--frozen-lockfile`) and commit the updated `pnpm-lock.yaml` with the `package.json` change.
 - `pnpm run smoke:clean-checkout` runs `node scripts/repo/verify-clean-install.mjs`, which runs the supported install and fails if it changed the lockfile or any tracked file, and then runs the workspace smoke test. The `clean-checkout-smoke` job in `.github/workflows/release-gates.yml` runs it on a fresh checkout.
+
+### Package-Level Contribution Guides
+
+Because `packages/bot` and `packages/sdk` have distinct build, testing, and architecture requirements, refer to their dedicated guides when working within individual packages:
+
+- [Bot Contribution Guide](packages/bot/CONTRIBUTING.md) — Unified Telegram & Discord bot architecture, boundaries, and commands.
+- [SDK Core Contribution Guide](packages/sdk/CONTRIBUTING.md) — Core SDK commands, build pipeline, conformance testing, and safety model.
 
 ## 🛠️ How to Contribute
 

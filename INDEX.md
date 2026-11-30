@@ -104,14 +104,14 @@ See detailed documentation:
 - [docs/TRANSACTION_JOURNEY_SLO.md](docs/TRANSACTION_JOURNEY_SLO.md) — Transaction user-journey SLIs, SLOs, and runbook
 - [docs/TYPE_SAFETY_CLEANUP.md](docs/TYPE_SAFETY_CLEANUP.md) — Type Safety Cleanup Program
 - [docs/VAULT_ACCOUNTING_INVARIANTS.md](docs/VAULT_ACCOUNTING_INVARIANTS.md) — Vault Accounting Invariants: core_vault State Consistency
-- [docs/agent-state-boundaries.md](docs/agent-state-boundaries.md) — Agent state boundaries
+- [docs/agent-state-boundaries.md](docs/agent-state-boundaries.md) — Agent state boundaries — Durable planner state requires explicit schema compatibility handling, while client cancellation must propagate safely without misreporting already-submitted transactions.
 - [docs/archive/README.md](docs/archive/README.md) — Documentation Archive
 - [docs/archive/implementation-reports/858-in-transit-bridge-accounting/ISSUE_858_DELIVERY_SUMMARY.md](docs/archive/implementation-reports/858-in-transit-bridge-accounting/ISSUE_858_DELIVERY_SUMMARY.md) — Issue #858 - Delivery Summary
 - [docs/archive/implementation-reports/858-in-transit-bridge-accounting/ISSUE_858_IMPLEMENTATION.md](docs/archive/implementation-reports/858-in-transit-bridge-accounting/ISSUE_858_IMPLEMENTATION.md) — Issue #858 Implementation Summary
 - [docs/archive/implementation-reports/858-in-transit-bridge-accounting/ISSUE_858_README.md](docs/archive/implementation-reports/858-in-transit-bridge-accounting/ISSUE_858_README.md) — Issue #858 - In-Transit Bridge Accounting
-- [docs/observability-boundaries.md](docs/observability-boundaries.md) — Observability boundaries
-- [docs/operations-safety-boundaries.md](docs/operations-safety-boundaries.md) — Operations safety boundaries
-- [docs/recovery-reliability-boundaries.md](docs/recovery-reliability-boundaries.md) — Recovery reliability boundaries
+- [docs/observability-boundaries.md](docs/observability-boundaries.md) — Observability boundaries — Observability requires bounded authentication alerts, provider measurements without sensitive labels, stable workflow correlation IDs, and structured Discord lifecycle events.
+- [docs/operations-safety-boundaries.md](docs/operations-safety-boundaries.md) — Operations safety boundaries — Operations require bounded disk usage, read-only incident controls, explicit provider failover decisions, and visible rotation or cleanup failures.
+- [docs/recovery-reliability-boundaries.md](docs/recovery-reliability-boundaries.md) — Recovery reliability boundaries — Recovery operations require authorized replay with idempotency guards, retention and legal-hold rules, restore-invariant verification, and destructive migration preflight review.
 - [docs/security/README.md](docs/security/README.md) — Agent Security Controls
 - [docs/security/SECRET_MANAGEMENT.md](docs/security/SECRET_MANAGEMENT.md) — Secret Management
 

@@ -10,9 +10,9 @@
     "test": "jest --config ../../jest.config.js --rootDir ../.. --runInBand --runTestsByPath packages/bot/src/__tests__/abuseReport.test.ts packages/bot/src/__tests__/portfolioPagination.test.ts packages/bot/src/__tests__/swapWizard.test.ts packages/bot/src/__tests__/helpProvider.test.ts"
   },
   "dependencies": {
-    "@chen-pilot/sdk-core": "*",
+    "@chen-pilot/sdk-core": "workspace:*",
     "axios": "^1.7.2",
-        "discord.js": "^14.16.3",
+    "discord.js": "^14.16.3",
     "dotenv": "^16.4.5",
     "stellar-sdk": "^13.0.0",
     "telegraf": "^4.16.3"
