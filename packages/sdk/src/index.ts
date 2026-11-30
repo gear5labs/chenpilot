@@ -100,6 +100,8 @@ export * from "./signingManifest";
 export * from "./performance";
 export {
   AssetIntelligence,
+  AssetLookupOptions,
+  ProviderDeadlines,
   AssetCache as AssetIntelligenceCache,
   CacheInvalidator,
   TrustScorer,
