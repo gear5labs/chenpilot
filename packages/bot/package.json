@@ -12,7 +12,6 @@
   "dependencies": {
     "@chen-pilot/sdk-core": "workspace:*",
     "axios": "^1.7.2",
-    "chartjs-node-canvas": "^4.1.6",
     "discord.js": "^14.16.3",
     "dotenv": "^16.4.5",
     "stellar-sdk": "^13.0.0",

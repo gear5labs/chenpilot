@@ -16,6 +16,7 @@ import { JobWorker } from "./jobs/jobWorker";
 import { buildDefaultJobHandlers } from "./jobs/jobHandlers";
 import { jobQueueService } from "./jobs/jobQueue.service";
 import { verifySecretConfiguration } from "./Security/secrets";
+import { checkSchemaCompatibility, type SchemaSource } from "./services/schemaCompatibility";
 
 class Server {
   private server: http.Server;
@@ -45,17 +46,36 @@ class Server {
         logger.info("Stellar large operation alert emitted", alert);
       });
 
+      let shuttingDown = false;
       const shutdown = async () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
         logger.info("Shutting down gracefully...");
+
+        // 1. Stop accepting new work: no new HTTP connections, no new jobs,
+        //    no new scheduled/streamed work.
+        const serverClosed = new Promise<void>((resolve) =>
+          this.server.close(() => {
+            logger.info("Server closed");
+            resolve();
+          })
+        );
         horizonOperationStreamerService.stop();
         priceSpikeAlertService.stop();
         retentionEngine.stop();
-        await this.jobWorker.stop();
+
+        // 2. Drain in-flight job handlers up to the deadline (#1069); jobs
+        //    still running at the deadline are returned to the queue.
+        const report = await this.jobWorker.stop();
+        logger.info("Job worker drain finished", report);
+
+        // 3. Release the database only after handlers are done or released.
+        await Promise.race([
+          serverClosed,
+          new Promise((resolve) => setTimeout(resolve, 5000)),
+        ]);
         await AppDataSource.destroy();
-        this.server.close(() => {
-          logger.info("Server closed");
-          process.exit(0);
-        });
+        process.exit(0);
       };
       // Refuse to boot a shared environment with placeholder, revoked or
       // mis-provisioned secrets.
@@ -65,6 +85,24 @@ class Server {
       await AppDataSource.initialize();
       console.log("DB connection established!");
       logger.info("Database connected successfully");
+
+      // Schema compatibility (#1064). Migrations are never run on boot; a
+      // mismatch is logged with the fix and keeps /ready failing (503).
+      const schema = await checkSchemaCompatibility(
+        AppDataSource as unknown as SchemaSource
+      );
+      if (schema.status === "COMPATIBLE") {
+        logger.info("Database schema compatible", { version: schema.requiredVersion });
+      } else {
+        logger.error("Database schema mismatch", {
+          status: schema.status,
+          requiredVersion: schema.requiredVersion,
+          appliedVersion: schema.appliedVersion,
+          pending: schema.pending,
+          unknown: schema.unknown,
+          action: schema.action,
+        });
+      }
 
       // Initialize model registry with certified models
       logger.info("Initializing model registry...");
