@@ -230,25 +230,24 @@ The circuit breaker operates automatically based on price violations:
 
 ### Function Authorization Matrix
 
-Privileged methods use `require_legacy_admin` (VaultAdmin / EmergencyAdmin / UpgradeAdmin via UnifiedAuth, currently the legacy admin). Pause blocks `set_backend_status` and `propose_upgrade`. Withdrawal remains available while paused.
+Privileged methods require a configured UnifiedAuth address and currently authenticate the legacy `Admin` address (role checks are not yet wired to UnifiedAuth). `init_without_unified_auth` is a deployment/bootstrap path: only `set_unified_auth` may be used for privileged configuration until the legacy admin configures it; all other privileged entry points fail closed. During upgrade mode, new deposits and admin/backend/config changes are blocked. Withdrawals, force-exit operations, recovery, pause controls, and upgrade cancellation/application remain available so an upgrade cannot trap funds or disable emergency controls.
 
-| Function | Required role | Pause behavior | Auth Check | Description |
-|----------|---------------|----------------|------------|-------------|
-| `init` | Public (once) | n/a | None | Initialize vault, token, UnifiedAuth |
-| `set_backend_status` | VaultAdmin or EmergencyAdmin | Rejected while paused | `require_vault_or_emergency_admin` | Toggle backend online/offline |
-| `pause` | VaultAdmin or EmergencyAdmin | Sets paused | `require_vault_or_emergency_admin` | Block new deposits |
-| `unpause` | VaultAdmin or EmergencyAdmin | Clears paused | `require_vault_or_emergency_admin` | Re-enable deposits |
-| `recovery` | VaultAdmin or EmergencyAdmin | Allowed | `require_vault_or_emergency_admin` | Cancel a pending force-exit |
-| `propose_upgrade` | UpgradeAdmin | Rejected while paused | `require_upgrade_admin` | Start upgrade timelock |
-| `cancel_upgrade` | UpgradeAdmin | Allowed | `require_upgrade_admin` | Abort pending upgrade |
-| `apply_upgrade` | Public after timelock | n/a | None after unlock | Deploy pending WASM |
-| `transfer_admin` | Current admin | Allowed | `require_legacy_admin` | Rotate legacy admin |
-| `set_unified_auth` | Current admin | Allowed | `require_legacy_admin` | Set UnifiedAuth contract |
-| `deposit` | Owner | Rejected while paused | `user.require_auth()` | Deposit vault token |
-| `withdrawal` | Owner | Allowed | `user.require_auth()` | Withdraw vault token |
-| `force_exit_request` | Owner | Allowed | `user.require_auth()` | Start force-exit when backend offline |
-| `force_exit_complete` | Owner | Allowed | `user.require_auth()` | Claim after challenge period |
-| `get_deposit` / `get_force_exit` / `is_paused` / `is_backend_online` / `auth_nonce` | Public | n/a | None | Read-only |
+| Function | Required role | Pause behavior | Upgrade-mode behavior | Auth Check | Description |
+|----------|---------------|----------------|-----------------------|------------|-------------|
+| `init` | Public (once) | n/a | n/a | None | Initialize with UnifiedAuth configured |
+| `init_without_unified_auth` | Public (once) | n/a | n/a | None | Bootstrap deployment before UnifiedAuth exists |
+| `set_backend_status` | VaultAdmin or EmergencyAdmin | Rejected while paused | Rejected | `require_vault_or_emergency_admin` | Toggle backend online/offline |
+| `pause` / `unpause` | VaultAdmin or EmergencyAdmin | Set/clear paused state | Allowed | `require_vault_or_emergency_admin` | Emergency control; pause blocks deposits |
+| `recovery` | VaultAdmin or EmergencyAdmin | Allowed | Allowed | `require_vault_or_emergency_admin` | Cancel a pending force-exit |
+| `propose_upgrade` | UpgradeAdmin | Rejected while paused | Rejected if already in upgrade mode | `require_upgrade_admin` | Start upgrade timelock |
+| `cancel_upgrade` | UpgradeAdmin | Allowed | Allowed; exits upgrade mode | `require_upgrade_admin` | Abort pending upgrade |
+| `apply_upgrade` | Public after timelock | n/a | Allowed; exits upgrade mode | UnifiedAuth must be configured | Deploy pending WASM |
+| `transfer_admin` | Current admin | Allowed | Rejected | `require_legacy_admin` | Rotate legacy admin |
+| `set_unified_auth` | Current admin | Allowed | Rejected | `require_legacy_admin` | Bootstrap or update UnifiedAuth address |
+| `deposit` | Owner | Rejected while paused | Rejected | `user.require_auth()` | Deposit vault token |
+| `withdrawal` | Owner | Allowed | Allowed | `user.require_auth()` | Withdraw vault token |
+| `force_exit_request` / `force_exit_complete` | Owner | Allowed | Allowed | `user.require_auth()` | Request/claim force-exit when backend is offline |
+| `get_deposit` / `get_force_exit` / `is_paused` / `is_backend_online` / `auth_nonce` | Public | n/a | Allowed | None | Read-only |
 
 ### Admin Permissions
 
@@ -736,3 +735,29 @@ This authorization matrix provides a comprehensive view of access control across
 5. **Event Emission**: All authorization changes should emit events
 
 Any authorization issues should be addressed before deployment to ensure proper access control and security.
+
+---
+
+## Authorization Argument Binding Fuzzing (#1063)
+
+A Soroban authorization signed by an address binds the **contract address**,
+**function symbol**, the **exact argument list** (order, values and count), and a
+**nonce**. `unified_auth/src/auth_binding_fuzz.rs` starts from a valid admin
+authorization for `grant_role` or `register_contract` and applies seeded random
+mutations:
+
+| Mutation | Example | Expected |
+|---|---|---|
+| Contract address | Auth names a second deployment of the same contract | Rejected |
+| Function symbol | Auth for `revoke_role` / `init` / near-miss `grant_rolf`, invoke `grant_role` | Rejected |
+| Argument order | Auth `(role, to)`, invoke `(to, role)` | Rejected |
+| Argument value | Auth for a different user, role or `ContractId` | Rejected |
+| Argument count | Auth with an argument dropped or an extra `()` appended | Rejected |
+| Nonce reuse | Replay a consumed authorization after its effect is undone | Rejected |
+
+Every rejected case asserts that storage on both deployments (super admin, all
+role flags, contract registrations) is unchanged. A control test asserts the
+exact authorized invocation succeeds.
+
+Run: `cargo test -p unified_auth auth_binding_fuzz` (256 iterations, fixed seed;
+a failure message names the iteration and mutation).

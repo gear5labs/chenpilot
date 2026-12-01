@@ -113,6 +113,7 @@ at the end of the table so reviewers can see them.
 | `INBOUND_JSON_LIMIT_BYTES` | Gateway (`src/config/config.ts`) | No | `1048576` | No | Maximum JSON request body size. |
 | `INBOUND_WEBHOOK_LIMIT_BYTES` | Gateway (`src/config/config.ts`) | No | `1048576` | No | Maximum webhook request body size. |
 | `INTERVENTION_SIGNING_SECRET` | Agents (`src/Agents/planner`) | No | — | Yes | HMAC secret for operator interventions. Interventions are disabled when unset. |
+| `JOB_SHUTDOWN_DEADLINE_MS` | Reliability (`src/jobs/jobWorker.ts`) | No | `25000` | No | Maximum duration in milliseconds to wait for active jobs to complete or be released during worker graceful shutdown. |
 | `JWT_ACCESS_SECRET` | Auth (`src/Auth/jwt.service.ts`) | Yes | — | Yes | Signs access tokens. |
 | `JWT_REFRESH_SECRET` | Auth (`src/Auth/jwt.service.ts`) | Yes | — | Yes | Signs refresh tokens. |
 | `JWT_RESET_EXPIRY` | Auth (`src/config/config.ts`) | No | `1h` | No | Password reset token lifetime. |
@@ -181,8 +182,6 @@ at the end of the table so reviewers can see them.
 | `STELLAR_NETWORK_PASSPHRASE` | Stellar (`src/config/config.ts`) | No | `derived from STELLAR_NETWORK` | No | Network passphrase override. |
 | `STELLAR_WEBHOOK_SECRET` | Gateway (`src/Gateway/webhook.service.ts`) | No | — | Yes | Verifies Stellar webhook signatures. |
 | `STRATEGY_REGISTRY_CONTRACT_ID` | Contracts (`src/services/contracts/contractMetadataRegistry.ts`) | No | — | No | Strategy registry contract address. |
-| `STRATEGY_REGISTRY_EPOCH_MS` | Agents (`src/Agents/tools/strategyRegistry.ts`) | No | `86400000` | No | Voting epoch length. |
-| `STRATEGY_REGISTRY_QUORUM` | Agents (`src/Agents/tools/strategyRegistry.ts`) | No | `3` | No | Votes required to register a strategy. |
 | `TELEGRAM_BOT_TOKEN` | Gateway (`src/Gateway/platformWebhook.service.ts`) | No | — | Yes | Telegram bot token; also used by the bot service. |
 | `TESTNET_*` | Contracts (`src/services/contracts/contractMetadataRegistry.ts`) | No | — | No | Family: testnet-scoped overrides such as `TESTNET_CORE_VAULT_CONTRACT_ID`, `TESTNET_SOROBAN_RPC_URL`, `TESTNET_NETWORK_PASSPHRASE`. |
 | `WEBAUTHN_ORIGIN` | Auth (`src/webauthn.js`) | No | `http://localhost:3000` | No | Expected WebAuthn origin. |
