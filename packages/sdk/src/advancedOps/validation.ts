@@ -50,7 +50,11 @@ export function isBalanceId(value: unknown): value is string {
 
 /** True when `value` is a non-negative canonical decimal within Stellar precision. */
 export function isAmount(value: unknown): value is string {
-  if (typeof value !== "string" || /[eE]/.test(value) || !AMOUNT_PATTERN.test(value)) {
+  if (
+    typeof value !== "string" ||
+    /[eE]/.test(value) ||
+    !AMOUNT_PATTERN.test(value)
+  ) {
     return false;
   }
   const [, fraction = ""] = value.split(".");
@@ -63,7 +67,8 @@ export function isPositiveAmount(value: unknown): value is string {
   const [whole, fraction = ""] = value.split(".");
   const scale = 10n ** BigInt(STELLAR_AMOUNT_PRECISION);
   const units =
-    BigInt(whole) * scale + BigInt(fraction.padEnd(STELLAR_AMOUNT_PRECISION, "0"));
+    BigInt(whole) * scale +
+    BigInt(fraction.padEnd(STELLAR_AMOUNT_PRECISION, "0"));
   return units > 0n;
 }
 

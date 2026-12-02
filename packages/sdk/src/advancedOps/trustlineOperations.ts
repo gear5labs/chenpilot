@@ -131,7 +131,10 @@ export function validateTrustlineParams(
   }
 
   if (kind === AdvancedOperationKind.TRUSTLINE_REMOVE) {
-    if (params.limit !== undefined && !(isAmount(params.limit) && scaled(params.limit) === 0n)) {
+    if (
+      params.limit !== undefined &&
+      !(isAmount(params.limit) && scaled(params.limit) === 0n)
+    ) {
       issues.push(
         error(
           "limit",

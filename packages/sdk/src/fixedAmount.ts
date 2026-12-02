@@ -55,7 +55,9 @@ export function parseScaledAmount(value: unknown, decimals: number): bigint {
     );
   }
   const mul = sign === "-" ? -1n : 1n;
-  const scaled = BigInt(int) * 10n ** BigInt(decimals) + BigInt(frac.padEnd(decimals, "0") || "0");
+  const scaled =
+    BigInt(int) * 10n ** BigInt(decimals) +
+    BigInt(frac.padEnd(decimals, "0") || "0");
   return mul * scaled;
 }
 
@@ -66,7 +68,10 @@ export function serializeScaledAmount(units: bigint, decimals: number): string {
   const abs = negative ? -units : units;
   const scale = 10n ** BigInt(decimals);
   const intPart = abs / scale;
-  const frac = (abs % scale).toString().padStart(decimals, "0").replace(/0+$/, "");
+  const frac = (abs % scale)
+    .toString()
+    .padStart(decimals, "0")
+    .replace(/0+$/, "");
   const body = frac ? `${intPart}.${frac}` : intPart.toString();
   return negative ? `-${body}` : body;
 }

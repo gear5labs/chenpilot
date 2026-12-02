@@ -187,10 +187,20 @@
           "renewal": "none",
           "on_expiry": "restore",
           "waiver": "Per-account data in instance storage (64 KB cap, loaded on every call). Should live in persistent storage; moving it needs a storage migration, tracked separately."
+        },
+        {
+          "key": "AuthMigrationComplete",
+          "tier": "Instance",
+          "owner": "core_vault",
+          "writers": ["complete_auth_migration"],
+          "class": "singleton",
+          "max_entry_bytes": 1024,
+          "renewal": "none",
+          "on_expiry": "restore"
         }
       ],
       "max_keys": {
-        "Instance": 7,
+        "Instance": 8,
         "Persistent": 2
       },
       "instance_renewal": {

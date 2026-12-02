@@ -1,5 +1,9 @@
 import fc from "fast-check";
-import { parseScaledAmount, serializeScaledAmount, sumAmounts } from "../fixedAmount";
+import {
+  parseScaledAmount,
+  serializeScaledAmount,
+  sumAmounts,
+} from "../fixedAmount";
 
 describe("SDK fixedAmount (#622)", () => {
   describe("parse/serialize round-trip", () => {
@@ -19,7 +23,9 @@ describe("SDK fixedAmount (#622)", () => {
     });
 
     it("rejects precision beyond the asset", () => {
-      expect(() => parseScaledAmount("0.00000001", 7)).toThrow(/exceeds precision/);
+      expect(() => parseScaledAmount("0.00000001", 7)).toThrow(
+        /exceeds precision/
+      );
     });
   });
 
@@ -30,7 +36,9 @@ describe("SDK fixedAmount (#622)", () => {
 
     it("handles dust and large values", () => {
       expect(sumAmounts(["0.0000001", "0.0000002"], 7)).toBe("0.0000003");
-      expect(sumAmounts(["999999999.9999999", "0.0000001"], 7)).toBe("1000000000");
+      expect(sumAmounts(["999999999.9999999", "0.0000001"], 7)).toBe(
+        "1000000000"
+      );
     });
 
     it("is exact for many terms (no float accumulation error)", () => {
@@ -106,14 +114,23 @@ describe("SDK fixedAmount (#622)", () => {
 
     it("rejects numbers, exponent notation, and excess precision, and accepts zero", () => {
       const { parsePublicAmount } = require("../fixedAmount");
-      const { isAmount, isPositiveAmount } = require("../advancedOps/validation");
+      const {
+        isAmount,
+        isPositiveAmount,
+      } = require("../advancedOps/validation");
       const maxSafe = Number.MAX_SAFE_INTEGER;
 
-      expect(() => parsePublicAmount(maxSafe, 7)).toThrow(/canonical decimal string/);
-      expect(() => parsePublicAmount(maxSafe + 2, 7)).toThrow(/Unsafe numeric amount/);
+      expect(() => parsePublicAmount(maxSafe, 7)).toThrow(
+        /canonical decimal string/
+      );
+      expect(() => parsePublicAmount(maxSafe + 2, 7)).toThrow(
+        /Unsafe numeric amount/
+      );
       expect(() => parsePublicAmount(0.1, 7)).toThrow(/Unsafe numeric amount/);
       expect(() => parsePublicAmount("1e7", 7)).toThrow(/exponent notation/);
-      expect(() => parsePublicAmount("0.00000001", 7)).toThrow(/exceeds precision/);
+      expect(() => parsePublicAmount("0.00000001", 7)).toThrow(
+        /exceeds precision/
+      );
       expect(parsePublicAmount("0", 7)).toBe(0n);
       expect(parsePublicAmount("9007199254740993", 0)).toBe(9007199254740993n);
 

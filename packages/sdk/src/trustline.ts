@@ -2,11 +2,7 @@ import { Horizon, Asset, Operation, xdr } from "@stellar/stellar-sdk";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { parseScaledAmount } from "./fixedAmount";
 import type { AbortSignalLike } from "./types";
-import {
-  combineSignals,
-  throwIfAborted,
-  isAbortError,
-} from "./abort";
+import { combineSignals, throwIfAborted, isAbortError } from "./abort";
 
 export interface TrustlineCheckResult {
   exists: boolean;
@@ -159,7 +155,9 @@ export async function resolveIssuerFromDomain(
       if (!response.ok) return undefined;
 
       const text = await response.text();
-      const currenciesMatch = text.match(/\[\[CURRENCIES\]\]([\s\S]*?)(?=\[\[|$)/g);
+      const currenciesMatch = text.match(
+        /\[\[CURRENCIES\]\]([\s\S]*?)(?=\[\[|$)/g
+      );
       if (!currenciesMatch) return undefined;
 
       for (const currencyBlock of currenciesMatch) {
@@ -194,7 +192,9 @@ export async function hasValidStellarTrustline(
   assetCode: string,
   assetIssuer?: string
 ): Promise<TrustlineCheckResult> {
-  const server = new Horizon.Server(horizonUrl || "https://horizon.stellar.org");
+  const server = new Horizon.Server(
+    horizonUrl || "https://horizon.stellar.org"
+  );
 
   if (!assetCode || assetCode.toUpperCase() === "XLM") {
     return { exists: true, authorized: true };
@@ -211,11 +211,12 @@ export async function hasValidStellarTrustline(
     };
   }
 
-  const balances: Record<string, unknown>[] = (account.balances as unknown as Record<string, unknown>[]) || [];
+  const balances: Record<string, unknown>[] =
+    (account.balances as unknown as Record<string, unknown>[]) || [];
   const match = balances.find((b) => {
     return (
-      b['asset_code'] === assetCode &&
-      (assetIssuer ? b['asset_issuer'] === assetIssuer : true)
+      b["asset_code"] === assetCode &&
+      (assetIssuer ? b["asset_issuer"] === assetIssuer : true)
     );
   });
 
@@ -273,7 +274,14 @@ function assetIssuerOf(asset: unknown): string | undefined {
 export async function assertTrustlineAuthorized(
   horizonUrl: string | undefined,
   accountId: string,
-  asset: string | { getCode?(): string; isNative?(): boolean; getIssuer?(): string; issuer?: string },
+  asset:
+    | string
+    | {
+        getCode?(): string;
+        isNative?(): boolean;
+        getIssuer?(): string;
+        issuer?: string;
+      },
   role: TransferAssetRole = "source",
   assetIssuer?: string
 ): Promise<TrustlineCheckResult> {
@@ -283,7 +291,12 @@ export async function assertTrustlineAuthorized(
 
   const code = assetCodeOf(asset);
   const issuer = assetIssuer ?? assetIssuerOf(asset);
-  const check = await hasValidStellarTrustline(horizonUrl, accountId, code, issuer);
+  const check = await hasValidStellarTrustline(
+    horizonUrl,
+    accountId,
+    code,
+    issuer
+  );
 
   if (!check.exists) {
     throw new TrustlineUnauthorizedError(
@@ -321,7 +334,13 @@ export async function assertTrustlinesForTransfer(
   horizonUrl: string | undefined,
   accountId: string,
   assets: Array<
-    string | { getCode?(): string; isNative?(): boolean; getIssuer?(): string; issuer?: string }
+    | string
+    | {
+        getCode?(): string;
+        isNative?(): boolean;
+        getIssuer?(): string;
+        issuer?: string;
+      }
   >
 ): Promise<TrustlineCheckResult[]> {
   const results: TrustlineCheckResult[] = [];
@@ -341,16 +360,23 @@ export async function findZeroBalanceTrustlines(
   horizonUrl: string | undefined,
   accountId: string
 ): Promise<TrustlineInfo[]> {
-  const server = new Horizon.Server(horizonUrl || "https://horizon.stellar.org");
+  const server = new Horizon.Server(
+    horizonUrl || "https://horizon.stellar.org"
+  );
   const account = await server.accounts().accountId(accountId).call();
-  const balances: Record<string, unknown>[] = (account.balances as unknown as Record<string, unknown>[]) || [];
+  const balances: Record<string, unknown>[] =
+    (account.balances as unknown as Record<string, unknown>[]) || [];
 
   return balances
-    .filter((b) => b['asset_type'] !== "native" && parseScaledAmount(b['balance'] as string, 7) === 0n)
+    .filter(
+      (b) =>
+        b["asset_type"] !== "native" &&
+        parseScaledAmount(b["balance"] as string, 7) === 0n
+    )
     .map((b) => ({
-      assetCode: b['asset_code'] as string,
-      assetIssuer: b['asset_issuer'] as string,
-      balance: b['balance'] as string,
+      assetCode: b["asset_code"] as string,
+      assetIssuer: b["asset_issuer"] as string,
+      balance: b["balance"] as string,
     }));
 }
 
@@ -366,7 +392,7 @@ export function buildTrustlineRemovalOps(
 }
 
 export interface AccountMergeBlocker {
-  type: 'trustline' | 'data_entry' | 'offers' | 'signers';
+  type: "trustline" | "data_entry" | "offers" | "signers";
   description: string;
   cleanupInstructions: string;
   affectedItems?: string[];
@@ -381,37 +407,50 @@ export async function checkAccountMergeBlockers(
   horizonUrl: string | undefined,
   accountId: string
 ): Promise<AccountMergePreflightResult> {
-  const server = new Horizon.Server(horizonUrl || "https://horizon.stellar.org");
+  const server = new Horizon.Server(
+    horizonUrl || "https://horizon.stellar.org"
+  );
   const blockers: AccountMergeBlocker[] = [];
 
   try {
     const account = await server.accounts().accountId(accountId).call();
-    const balances: Record<string, unknown>[] = (account.balances as unknown as Record<string, unknown>[]) || [];
+    const balances: Record<string, unknown>[] =
+      (account.balances as unknown as Record<string, unknown>[]) || [];
 
     // Check for non-zero balance trustlines
     const nonZeroTrustlines = balances
-      .filter((b) => b['asset_type'] !== "native" && parseScaledAmount(b['balance'] as string, 7) !== 0n)
-      .map((b) => `${b['asset_code']}:${b['asset_issuer']}`);
+      .filter(
+        (b) =>
+          b["asset_type"] !== "native" &&
+          parseScaledAmount(b["balance"] as string, 7) !== 0n
+      )
+      .map((b) => `${b["asset_code"]}:${b["asset_issuer"]}`);
 
     if (nonZeroTrustlines.length > 0) {
       blockers.push({
-        type: 'trustline',
+        type: "trustline",
         description: `${nonZeroTrustlines.length} trustline(s) with non-zero balance`,
-        cleanupInstructions: 'Send all asset balances to another account or use payment operations to reduce balances to zero before merging',
+        cleanupInstructions:
+          "Send all asset balances to another account or use payment operations to reduce balances to zero before merging",
         affectedItems: nonZeroTrustlines,
       });
     }
 
     // Check for zero-balance trustlines
     const zeroBalanceTrustlines = balances
-      .filter((b) => b['asset_type'] !== "native" && parseScaledAmount(b['balance'] as string, 7) === 0n)
-      .map((b) => `${b['asset_code']}:${b['asset_issuer']}`);
+      .filter(
+        (b) =>
+          b["asset_type"] !== "native" &&
+          parseScaledAmount(b["balance"] as string, 7) === 0n
+      )
+      .map((b) => `${b["asset_code"]}:${b["asset_issuer"]}`);
 
     if (zeroBalanceTrustlines.length > 0) {
       blockers.push({
-        type: 'trustline',
+        type: "trustline",
         description: `${zeroBalanceTrustlines.length} zero-balance trustline(s) must be removed`,
-        cleanupInstructions: 'Use changeTrust operations with limit "0" to remove these trustlines before merging',
+        cleanupInstructions:
+          'Use changeTrust operations with limit "0" to remove these trustlines before merging',
         affectedItems: zeroBalanceTrustlines,
       });
     }
@@ -420,39 +459,51 @@ export async function checkAccountMergeBlockers(
     const dataEntries = Object.keys((account as any).data || {});
     if (dataEntries.length > 0) {
       blockers.push({
-        type: 'data_entry',
+        type: "data_entry",
         description: `${dataEntries.length} data entry/entries must be removed`,
-        cleanupInstructions: 'Use manageData operations with null value to remove all data entries before merging',
+        cleanupInstructions:
+          "Use manageData operations with null value to remove all data entries before merging",
         affectedItems: dataEntries,
       });
     }
 
     // Check for open offers
-    const offersResponse = await server.offers().forAccount(accountId).limit(200).call();
-    const offers = ((offersResponse.records || []) as unknown) as Array<Record<string, unknown>>;
+    const offersResponse = await server
+      .offers()
+      .forAccount(accountId)
+      .limit(200)
+      .call();
+    const offers = (offersResponse.records || []) as unknown as Array<
+      Record<string, unknown>
+    >;
     if (offers.length > 0) {
       blockers.push({
-        type: 'offers',
+        type: "offers",
         description: `${offers.length} open offer(s) must be cancelled`,
-        cleanupInstructions: 'Use manageSellOffer or manageBuyOffer operations with amount "0" to cancel all open offers before merging',
-        affectedItems: offers.map((o) => `Offer #${o['id']}`),
+        cleanupInstructions:
+          'Use manageSellOffer or manageBuyOffer operations with amount "0" to cancel all open offers before merging',
+        affectedItems: offers.map((o) => `Offer #${o["id"]}`),
       });
     }
 
     // Check for additional signers
-    const signers = ((account as any).signers || []) as Array<Record<string, unknown>>;
-    const additionalSigners = signers.filter((s) => s['key'] !== accountId);
+    const signers = ((account as any).signers || []) as Array<
+      Record<string, unknown>
+    >;
+    const additionalSigners = signers.filter((s) => s["key"] !== accountId);
     if (additionalSigners.length > 0) {
       blockers.push({
-        type: 'signers',
+        type: "signers",
         description: `${additionalSigners.length} additional signer(s) must be removed`,
-        cleanupInstructions: 'Use setOptions operations with weight 0 to remove all additional signers before merging',
-        affectedItems: additionalSigners.map((s) => s['key'] as string),
+        cleanupInstructions:
+          "Use setOptions operations with weight 0 to remove all additional signers before merging",
+        affectedItems: additionalSigners.map((s) => s["key"] as string),
       });
     }
-
   } catch (error) {
-    throw new Error(`Failed to check account merge blockers: ${error instanceof Error ? error.message : String(error)}`);
+    throw new Error(
+      `Failed to check account merge blockers: ${error instanceof Error ? error.message : String(error)}`
+    );
   }
 
   return {
@@ -536,13 +587,18 @@ export class TrustlineWorkflowBuilder {
 
     if (this.config.source) {
       try {
-        const account = await server.accounts().accountId(this.config.source).call();
-        const trustlines = (account.balances as unknown as Record<string, unknown>[])
-          .filter((b) => b['asset_type'] !== "native")
+        const account = await server
+          .accounts()
+          .accountId(this.config.source)
+          .call();
+        const trustlines = (
+          account.balances as unknown as Record<string, unknown>[]
+        )
+          .filter((b) => b["asset_type"] !== "native")
           .map((b) => ({
-            assetCode: b['asset_code'] as string,
-            assetIssuer: b['asset_issuer'] as string,
-            balance: b['balance'] as string,
+            assetCode: b["asset_code"] as string,
+            assetIssuer: b["asset_issuer"] as string,
+            balance: b["balance"] as string,
           }));
         existingTrustlines.push(...trustlines);
         sourceAccount = this.config.source;
@@ -554,7 +610,10 @@ export class TrustlineWorkflowBuilder {
     const resolvedAssets = await Promise.all(
       this.assets.map(async (a) => {
         if (a.assetIssuer.includes(".") && !a.assetIssuer.startsWith("G")) {
-          const issuer = await resolveIssuerFromDomain(a.assetIssuer, a.assetCode);
+          const issuer = await resolveIssuerFromDomain(
+            a.assetIssuer,
+            a.assetCode
+          );
           return issuer ? { ...a, assetIssuer: issuer } : a;
         }
         return a;
@@ -612,13 +671,18 @@ export class TrustlineWorkflowBuilder {
 
     if (this.config.source) {
       try {
-        const account = await server.accounts().accountId(this.config.source).call();
-        const trustlines = (account.balances as unknown as Record<string, unknown>[])
-          .filter((b) => b['asset_type'] !== "native")
+        const account = await server
+          .accounts()
+          .accountId(this.config.source)
+          .call();
+        const trustlines = (
+          account.balances as unknown as Record<string, unknown>[]
+        )
+          .filter((b) => b["asset_type"] !== "native")
           .map((b) => ({
-            assetCode: b['asset_code'] as string,
-            assetIssuer: b['asset_issuer'] as string,
-            balance: b['balance'] as string,
+            assetCode: b["asset_code"] as string,
+            assetIssuer: b["asset_issuer"] as string,
+            balance: b["balance"] as string,
           }));
         existingTrustlines.push(...trustlines);
         accountExists = true;
@@ -632,7 +696,10 @@ export class TrustlineWorkflowBuilder {
     const resolvedAssets = await Promise.all(
       this.assets.map(async (a) => {
         if (a.assetIssuer.includes(".") && !a.assetIssuer.startsWith("G")) {
-          const issuer = await resolveIssuerFromDomain(a.assetIssuer, a.assetCode);
+          const issuer = await resolveIssuerFromDomain(
+            a.assetIssuer,
+            a.assetCode
+          );
           return issuer ? { ...a, assetIssuer: issuer } : a;
         }
         return a;
@@ -644,9 +711,7 @@ export class TrustlineWorkflowBuilder {
         (t) => t.assetCode === a.assetCode && t.assetIssuer === a.assetIssuer
       );
       if (hasExisting) {
-        warnings.push(
-          `Trustline for ${a.assetCode} already exists on account`
-        );
+        warnings.push(`Trustline for ${a.assetCode} already exists on account`);
       }
     });
 
@@ -666,12 +731,18 @@ export class TrustlineWorkflowBuilder {
     };
   }
 
-  estimate(previewResult?: TrustlineWorkflowPreview): TrustlineWorkflowResourceEstimate {
+  estimate(
+    previewResult?: TrustlineWorkflowPreview
+  ): TrustlineWorkflowResourceEstimate {
     this.step = TrustlineWorkflowStep.ESTIMATING;
 
-    const preview = previewResult || { assetsToTrust: [], trustlinesToRemove: [] };
+    const preview = previewResult || {
+      assetsToTrust: [],
+      trustlinesToRemove: [],
+    };
     const trustlinesToRemove = preview.trustlinesToRemove || [];
-    const operationCount = preview.assetsToTrust.length + trustlinesToRemove.length;
+    const operationCount =
+      preview.assetsToTrust.length + trustlinesToRemove.length;
     const trustlinesCreated = preview.assetsToTrust.length;
     const trustlinesRemoved = trustlinesToRemove.length;
     const reservesRequired = trustlinesCreated.toString();
@@ -712,7 +783,10 @@ export function validateDestinationReceivingCapacity(
     const decimals = 7;
     const balance = parseScaledAmount(trustline.balance, decimals);
     const limit = parseScaledAmount(trustline.limit, decimals);
-    const buying = parseScaledAmount(trustline.buyingLiabilities || "0", decimals);
+    const buying = parseScaledAmount(
+      trustline.buyingLiabilities || "0",
+      decimals
+    );
     const payment = parseScaledAmount(amount, decimals);
     return payment <= limit - (balance + buying);
   } catch {
@@ -721,4 +795,3 @@ export function validateDestinationReceivingCapacity(
 }
 
 export default hasValidStellarTrustline;
-
