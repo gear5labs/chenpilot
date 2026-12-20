@@ -16,6 +16,15 @@ export interface CacheStats {
   misses: number;
 }
 
+/**
+ * Cache entries expire at age >= ttl. The exact TTL boundary is therefore
+ * considered expired. This rule is shared by all cache tiers.
+ */
+export function isCacheEntryExpired(entry: CacheEntry, now: number = Date.now()): boolean {
+  const age = now - entry.timestamp;
+  return age >= entry.ttl;
+}
+
 export class MemoryCache {
   private cache: Map<string, CacheEntry>;
   private maxSize: number;
@@ -34,7 +43,7 @@ export class MemoryCache {
    */
   get(key: string): CacheEntry | null {
     const entry = this.cache.get(key);
-    
+
     if (!entry) {
       this.stats.misses++;
       return null;
@@ -107,8 +116,7 @@ export class MemoryCache {
    * Check if entry is expired
    */
   private isExpired(entry: CacheEntry): boolean {
-    const age = Date.now() - entry.timestamp;
-    return age > entry.ttl;
+    return isCacheEntryExpired(entry);
   }
 
   /**

@@ -3,7 +3,7 @@
  * Multi-layer caching with automatic invalidation
  */
 
-import { MemoryCache } from '../cache/MemoryCache';
+import { MemoryCache, isCacheEntryExpired } from '../cache/MemoryCache';
 import { PersistentCache } from '../cache/PersistentCache';
 import { CacheKey } from '../cache/CacheKey';
 import { CachePolicy, EvictionPolicy } from '../cache/CachePolicy';
@@ -41,9 +41,9 @@ export class AssetCache {
   private config: CacheConfig;
 
   // Remote cache tier counters (#1322). There is no remote cache client
-  // implemented yet (see the `// TODO: Implement remote cache support`
+  // implemented yet (see the ```// TODO: Implement remote cache support```
   // markers below), so these stay at their stable zero defaults whenever
-  // `config.remote` is absent or disabled. `remoteHits` and `remoteErrors`
+  // `config.remote` absent or disabled. `remoteHits` and `remoteErrors`
   // also stay at zero today even when `config.remote.enabled` is true,
   // since a lookup can only ever reach a miss until a real remote client
   // exists; they are tracked now so getStats()'s shape, and callers that
@@ -56,7 +56,7 @@ export class AssetCache {
     this.config = config;
     this.cachePolicy = new CachePolicy(EvictionPolicy.LRU);
     this.memoryCache = new MemoryCache(config.memory.maxSize, config.memory.ttl);
-    
+
     if (config.persistent.enabled) {
       this.persistentCache = new PersistentCache(config.persistent.path, config.persistent.ttl);
     } else {
@@ -172,7 +172,7 @@ export class AssetCache {
    */
   getStats(): {
     memory: { size: number; hits: number; misses: number };
-    persistent: { size: number; hits: number; misses: number };
+    persistent: { size: number; hits: number; misses: number; };
     remote: { size: number; hits: number; misses: number; errors: number };
   } {
     const memoryStats = this.memoryCache.getStats();
@@ -195,8 +195,7 @@ export class AssetCache {
    * Check if cache entry is expired
    */
   private isExpired(entry: CacheEntry): boolean {
-    const age = Date.now() - entry.timestamp;
-    return age > entry.ttl;
+    return isCacheEntryExpired(entry);
   }
 
   /**
