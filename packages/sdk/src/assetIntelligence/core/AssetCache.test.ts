@@ -1,4 +1,4 @@
-import { describe, expect, it } from "@jest/globals";
+import { describe, expect, it, jest } from "@Jest/globals";
 import { AssetCache, CacheConfig } from "./AssetCache";
 import { Asset, AssetData } from "./types";
 
@@ -90,5 +90,89 @@ describe("AssetCache remote cache statistics (#1322)", () => {
     await cache.get(makeAsset("UNKNOWN"), "general");
 
     expect(cache.getStats().remote.misses).toBe(0);
+  });
+});
+
+describe("AssetCache TTL boundary expiration", () => {
+  const TTL = 10_000;
+
+  function withClock(fn: (clock: { now: number }) => Promise<void>): Promise<void> {
+    const clock = { now: 1000 };
+    const spy = jest.spyOn(Date, "now").mockImplementation(() => clock.now);
+    return Promise.resolve()
+      .then(() => fn(clock))
+      .finally(() => spy.mockRestore());
+  }
+
+  it("memory tier: serves entries just-before TTL, expires exactly-at TTL, and stays expired just-after TTL", async () => {
+    await withClock(async (clock) => {
+      const cache = new AssetCache(makeConfig({ memory: { maxSize: 100, ttl: TTL } }));
+      const asset = makeAsset();
+
+      await cache.set(asset, "general", makeData());
+
+      clock.now += TTL - 1;
+      expect(await cache.get(asset, "general")).notToBeNull();
+
+      clock.now += 1; // exactly at TTL
+      expect(await cache.get(asset, "general")).toBeNull();
+
+      clock.now += 1; // just after TTL
+      expect(await cache.get(asset, "general")).toBeNull();
+    });
+  });
+
+  it("memory tier: successfully returns a fresh entry and misses an expired entry", async () => {
+    await withClock(async (clock) => {
+      const cache = new AssetCache(makeConfig({ memory: { maxSize: 100, ttl: TTL } }));
+      const asset = makeAsset();
+      const data = makeData();
+
+      await cache.set(asset, "general", data);
+      expect(await cache.get(asset, "general")).toEqual(data);
+
+      clock.now += TTL;
+      expect(await cache.get(asset, "general")).toBeNull();
+    });
+  });
+
+  it("persistent tier: expires at age equal to TTL", async () => {
+    await withClock(async (clock) => {
+      const cache = new AssetCache(
+        makeConfig({
+          memory: { maxSize: 0, ttl: TTL },
+          persistent: { enabled: true, path: "", ttl: TTL },
+        })
+      );
+      const asset = makeAsset();
+
+      await cache.set(asset, "general", makeData());
+
+      clock.now += TTL - 1;
+      expect(await cache.get(asset, "general")).notToBeNull();
+
+      clock.now += 1;
+      expect(await cache.get(asset, "general")).toBeNull();
+    });
+  });
+
+  it("remote tier: expires at age equal to TTL", async () => {
+    await withClock(async (clock) => {
+      const cache = new AssetCache(
+        makeConfig({
+          memory: { maxSize: 0, ttl: TTL },
+          remote: { enabled: true, host: "localhost", port: 1234, ttl: TTL },
+        })
+      );
+      const asset = makeAsset();
+
+      await cache.set(asset, "general", makeData());
+
+      clock.now += TTL - 1;
+      expect(await cache.get(asset, "general")).notToBeNull();
+
+      clock.now += 1;
+      expect(await cache.get(asset, "general")).toBeNull();
+    });
   });
 });

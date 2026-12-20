@@ -3,7 +3,7 @@
  * Disk-based cache for persistence across restarts
  */
 
-import { CacheEntry, CacheStats } from './MemoryCache';
+import { CacheEntry, CacheStats, isCacheEntryExpired } from './MemoryCache';
 
 // Node.js filesystem and path modules
 declare const fs: {
@@ -28,7 +28,7 @@ export class PersistentCache {
     this.cacheDir = cachePath;
     this.defaultTTL = defaultTTL;
     this.stats = { size: 0, hits: 0, misses: 0 };
-    
+
     // Ensure cache directory exists
     if (!fs.existsSync(this.cacheDir)) {
       fs.mkdirSync(this.cacheDir, { recursive: true });
@@ -41,7 +41,7 @@ export class PersistentCache {
   async get(key: string): Promise<CacheEntry | null> {
     try {
       const filePath = this.getFilePath(key);
-      
+
       if (!fs.existsSync(filePath)) {
         this.stats.misses++;
         return null;
@@ -124,8 +124,7 @@ export class PersistentCache {
    * Check if entry is expired
    */
   private isExpired(entry: CacheEntry): boolean {
-    const age = Date.now() - entry.timestamp;
-    return age > entry.ttl;
+    return isCacheEntryExpired(entry);
   }
 
   /**
