@@ -3,6 +3,7 @@ import {
   WorkflowResult,
   WorkflowState,
 } from "./services/workflowService";
+import { parseStrictBoundedInteger } from "./strictInput";
 
 export interface MultisigConfig {
   threshold: number;
@@ -85,18 +86,19 @@ export class MultisigWizard implements Workflow {
   }
 
   /**
-   * Step 1: Ask for threshold
+   * Step 1: Ask for threshold. Parsed strictly (#1316): no fractions,
+   * no signs, no trailing text, and no unsafe numeric magnitude.
    */
   private handleStep1(state: WorkflowState, input: string): WorkflowResult {
-    const threshold = parseInt(input);
+    const threshold = parseStrictBoundedInteger(
+      input,
+      this.MIN_THRESHOLD,
+      this.MAX_THRESHOLD
+    );
 
-    if (
-      isNaN(threshold) ||
-      threshold < this.MIN_THRESHOLD ||
-      threshold > this.MAX_THRESHOLD
-    ) {
+    if (threshold === null) {
       return {
-        message: `⚠️ Invalid threshold. Please enter a number between ${this.MIN_THRESHOLD} and ${this.MAX_THRESHOLD}.`,
+        message: `⚠️ Invalid threshold. Please enter a whole number between ${this.MIN_THRESHOLD} and ${this.MAX_THRESHOLD}.`,
       };
     }
 
@@ -111,24 +113,25 @@ export class MultisigWizard implements Workflow {
   }
 
   /**
-   * Step 2: Ask for number of signers
+   * Step 2: Ask for number of signers. Parsed strictly (#1316).
    */
   private handleStep2(state: WorkflowState, input: string): WorkflowResult {
-    const numSigners = parseInt(input);
+    const numSigners = parseStrictBoundedInteger(input, 1, this.MAX_SIGNERS);
 
-    if (isNaN(numSigners) || numSigners < 1 || numSigners > this.MAX_SIGNERS) {
+    if (numSigners === null) {
       return {
-        message: `⚠️ Invalid number of signers. Please enter a number between 1 and ${this.MAX_SIGNERS}.`,
+        message: `⚠️ Invalid number of signers. Please enter a whole number between 1 and ${this.MAX_SIGNERS}.`,
       };
     }
 
-    if (numSigners < state.data.threshold!) {
+    if (numSigners < (state.data.threshold as number)) {
       return {
         message: `⚠️ Number of signers must be at least equal to the threshold (${state.data.threshold}).`,
       };
     }
 
     state.data.signers = [];
+    state.data.signerCount = numSigners;
     state.step = 3;
 
     return {
@@ -139,7 +142,10 @@ export class MultisigWizard implements Workflow {
   }
 
   /**
-   * Step 3: Collect signer keys
+   * Step 3: Collect signer keys. Validates Stellar address encoding and
+   * rejects duplicate signers before the threshold step is reached (#1303).
+   * Invalid input stays on this step with field-specific feedback and
+   * never echoes back the rejected value itself.
    */
   private handleStep3(state: WorkflowState, input: string): WorkflowResult {
     const signers = state.data.signers as Array<{
@@ -147,9 +153,6 @@ export class MultisigWizard implements Workflow {
       weight: number;
     }>;
 
-  private handleStep3(state: WizardState, input: string): WizardResponse {
-    const signers = state.config.signers!;
-    // Check if we're adding a signer or moving to next step
     if (input.toLowerCase() === "done" || input.toLowerCase() === "next") {
       if (signers.length === 0) {
         return {
@@ -165,53 +168,53 @@ export class MultisigWizard implements Workflow {
       };
     }
 
-    // Validate Stellar public key
-    if (!this.isValidPublicKey(input)) {
+    const trimmedInput = input.trim();
+
+    if (!this.isValidPublicKey(trimmedInput)) {
       return {
         message:
-          "⚠️ Invalid Stellar public key. Please enter a valid public key (starts with 'G').",
+          "⚠️ Invalid Stellar public key. Please enter a valid public key (starts with 'G', 56 characters).",
       };
     }
 
-    // Check for duplicates
-    if (signers.some((s) => s.key === input)) {
+    if (signers.some((s) => s.key === trimmedInput)) {
       return {
         message:
           "⚠️ This signer has already been added. Please enter a different key.",
       };
     }
 
-    // Add signer with default weight
     signers.push({
-      key: input,
+      key: trimmedInput,
       weight: 1,
     });
 
     state.step = 3; // Stay on step 3 to collect more signers
 
-    const message = `✅ Signer ${signers.length} added: \`${input.slice(0, 8)}...\`\n\n`;
+    const threshold = state.data.threshold as number;
+    const message = `✅ Signer ${signers.length} added: \`${trimmedInput.slice(0, 8)}...\`\n\n`;
 
-    if (signers.length < state.data.threshold!) {
+    if (signers.length < threshold) {
       return {
         message:
           message +
-          `You need at least ${state.data.threshold} signers total. Add another key or type 'done' to continue.`,
-        nextStep: 3,
-        data: state.data,
-      };
-    } else {
-      return {
-        message:
-          message +
-          `Minimum threshold reached (${state.data.threshold}). Add more signers or type 'done' to continue.`,
+          `You need at least ${threshold} signers total. Add another key or type 'done' to continue.`,
         nextStep: 3,
         data: state.data,
       };
     }
+
+    return {
+      message:
+        message +
+        `Minimum threshold reached (${threshold}). Add more signers or type 'done' to continue.`,
+      nextStep: 3,
+      data: state.data,
+    };
   }
 
   /**
-   * Step 4: Configure signer weights
+   * Step 4: Configure signer weights. Parsed strictly (#1316).
    */
   private handleStep4(state: WorkflowState, input: string): WorkflowResult {
     const signers = state.data.signers as Array<{
@@ -248,28 +251,24 @@ export class MultisigWizard implements Workflow {
       };
     }
 
-    const signerIndex = parseInt(parts[0]) - 1;
-    const weight = parseInt(parts[1]);
+    const signerNumber = parseStrictBoundedInteger(parts[0], 1, signers.length);
+    const weight = parseStrictBoundedInteger(parts[1], 1, this.MAX_THRESHOLD);
 
-    if (
-      isNaN(signerIndex) ||
-      signerIndex < 0 ||
-      signerIndex >= signers.length
-    ) {
+    if (signerNumber === null) {
       return {
-        message: `⚠️ Invalid signer number. Please enter a number between 1 and ${signers.length}.`,
+        message: `⚠️ Invalid signer number. Please enter a whole number between 1 and ${signers.length}.`,
       };
     }
 
-    if (isNaN(weight) || weight < 1 || weight > this.MAX_THRESHOLD) {
+    if (weight === null) {
       return {
-        message: `⚠️ Invalid weight. Please enter a number between 1 and ${this.MAX_THRESHOLD}.`,
+        message: `⚠️ Invalid weight. Please enter a whole number between 1 and ${this.MAX_THRESHOLD}.`,
       };
     }
 
+    const signerIndex = signerNumber - 1;
     signers[signerIndex].weight = weight;
 
-    // Show current weights and ask if done
     const weightList = signers
       .map(
         (s, i) => `${i + 1}. \`${s.key.slice(0, 8)}...\`: weight ${s.weight}`
@@ -280,18 +279,13 @@ export class MultisigWizard implements Workflow {
       message: `✅ Signer ${signerIndex + 1} weight set to ${weight}\n\nCurrent weights:\n${weightList}\n\nConfigure more weights or type 'done' to continue.`,
       nextStep: 4,
       data: state.data,
-    const weightList = signers.map((s, i) => `${i + 1}. \`${s.key.slice(0, 8)}...\`: weight ${s.weight}`).join('\n');
-    
-    return {
-      message: `✅ Signer ${signerIndex + 1} weight set to ${weight}\n\nCurrent weights:\n${weightList}\n\nConfigure more weights or type 'done' to continue.`,      nextStep: 4,
-      config: state.config,
     };
   }
 
   /**
    * Step 5: Confirm configuration
    */
-  private handleStep5(state: WorkflowState, input: string): WorkflowResult {
+  private async handleStep5(state: WorkflowState, input: string): Promise<WorkflowResult> {
     const trimmedInput = input.trim().toLowerCase();
 
     if (
@@ -315,12 +309,20 @@ export class MultisigWizard implements Workflow {
   }
 
   /**
-   * Complete the wizard and return the final configuration
+   * Complete the wizard: calls the backend to create the multisig wallet
+   * only now that the signer/threshold configuration has been explicitly
+   * confirmed (#1302). A backend rejection or timeout is reported as a
+   * recoverable workflow outcome -- the wizard never claims the wallet was
+   * created unless the backend actually confirms it. The call is keyed by
+   * this workflow's own `workflowId` as the idempotency key (#1304) --
+   * stable across retries since it is generated once in `start()` and
+   * persisted with the rest of the workflow state, so a repeated or
+   * retried confirmation for the same session never submits the setup
+   * twice.
    */
-  private completeWizard(state: WorkflowState): WorkflowResult {
+  private async completeWizard(state: WorkflowState): Promise<WorkflowResult> {
     const config = state.data as unknown as MultisigConfig;
 
-    // Validate final configuration
     const totalWeight = config.signers.reduce((sum, s) => sum + s.weight, 0);
     if (totalWeight < config.threshold) {
       return {
@@ -329,8 +331,26 @@ export class MultisigWizard implements Workflow {
       };
     }
 
+    const { botWorkflowManager } = await import("./services/workflowService");
+    const creation = await botWorkflowManager.createMultisigWallet(
+      state.userId,
+      state.platform,
+      { threshold: config.threshold, signers: config.signers },
+      state.workflowId
+    );
+
+    if (!creation.success) {
+      const retryHint = creation.recoverable
+        ? "Please reply 'yes' to try again, or 'no' to cancel."
+        : "Please start over with 'no' to cancel.";
+      return {
+        message: `⚠️ Wallet creation failed: ${creation.error ?? "unknown error"}. ${retryHint}`,
+        isComplete: !creation.recoverable,
+      };
+    }
+
     return {
-      message: this.getSummaryMessage(config),
+      message: this.getSummaryMessage(config, creation.walletId),
       isComplete: true,
       data: state.data,
     };
@@ -339,8 +359,7 @@ export class MultisigWizard implements Workflow {
   /**
    * Get the message for the current wizard step
    */
-  public getStepMessage(state: WorkflowState): string {
-  private getStepMessage(state: WizardState): string {
+  getStepMessage(state: WorkflowState): string {
     switch (state.step) {
       case 1:
         return (
@@ -359,7 +378,7 @@ export class MultisigWizard implements Workflow {
         );
 
       case 3: {
-        const currentCount = state.data.signers?.length || 0;
+        const currentCount = (state.data.signers as unknown[] | undefined)?.length || 0;
         return (
           `🔐 **Multisig Setup Wizard**\n\n` +
           `Step 3/5: Add Signers\n\n` +
@@ -374,25 +393,8 @@ export class MultisigWizard implements Workflow {
           key: string;
           weight: number;
         }>;
-        return `🔐 **Multisig Setup Wizard**\n\n` +
-               `Step 2/5: Number of Signers\n\n` +
-               `How many signers will this account have? (1-20)\n\n` +
-               `Note: You need at least ${state.config.threshold} signers to meet the threshold.`;
-
-      case 3: {
-        const currentCount = state.config.signers?.length || 0;
-        return `🔐 **Multisig Setup Wizard**\n\n` +
-               `Step 3/5: Add Signers\n\n` +
-               `Signers added: ${currentCount}\n` +
-               `Signers needed: at least ${state.config.threshold}\n\n` +
-               `Enter a Stellar public key to add a signer, or type 'done' to continue.`;
-      }
-
-      case 4: {
-        const signers = state.config.signers!;
         if (signers.length === 1) {
-          state.step = 5;
-          return this.getStepMessage(state);
+          return this.getStepMessage({ ...state, step: 5 });
         }
         const weightList = signers
           .map(
@@ -408,13 +410,6 @@ export class MultisigWizard implements Workflow {
           `Example: 1 2 (sets signer 1's weight to 2)\n\n` +
           `Type 'done' when finished.`
         );
-        const weightList = signers.map((s, i) => `${i + 1}. \`${s.key.slice(0, 8)}...\`: weight ${s.weight}`).join('\n');
-        return `🔐 **Multisig Setup Wizard**\n\n` +
-               `Step 4/5: Configure Weights\n\n` +
-               `Current weights:\n${weightList}\n\n` +
-               `Use format: <signer_number> <weight>\n` +
-               `Example: 1 2 (sets signer 1's weight to 2)\n\n` +
-               `Type 'done' when finished.`;
       }
 
       case 5:
@@ -433,7 +428,7 @@ export class MultisigWizard implements Workflow {
   /**
    * Get a summary of the multisig configuration
    */
-  private getSummaryMessage(config: MultisigConfig): string {
+  private getSummaryMessage(config: MultisigConfig, walletId?: string): string {
     const signersList = config.signers
       .map(
         (s, i) => `${i + 1}. \`${s.key.slice(0, 8)}...\` (weight: ${s.weight})`
@@ -443,6 +438,7 @@ export class MultisigWizard implements Workflow {
     const totalWeight = config.signers.reduce((sum, s) => sum + s.weight, 0);
 
     return (
+      (walletId ? `✅ **Multisig wallet created!** (\`${walletId}\`)\n\n` : "") +
       `**Configuration Summary:**\n\n` +
       `📊 Threshold: ${config.threshold}\n` +
       `⚖️ Total Weight: ${totalWeight}\n` +

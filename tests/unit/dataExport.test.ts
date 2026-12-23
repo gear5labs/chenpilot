@@ -2,6 +2,7 @@ import { DataExportService, ExportOwnershipError } from "../../src/services/Data
 import { User } from "../../src/Auth/user.entity";
 import { Contact } from "../../src/Contacts/contact.entity";
 import { RefreshToken } from "../../src/Auth/refreshToken.entity";
+import { TransactionLifecycle } from "../../src/transactions/TransactionLifecycle.entity";
 import { memoryStore } from "../../src/Agents/memory/memory";
 import AppDataSource from "../../src/config/Datasource";
 import { auditLogService } from "../../src/AuditLog/auditLog.service";
@@ -21,6 +22,7 @@ describe("DataExportService", () => {
   let mockUserRepository: Record<string, unknown>;
   let mockContactRepository: Record<string, unknown>;
   let mockRefreshTokenRepository: Record<string, unknown>;
+  let mockTransactionLifecycleRepository: Record<string, unknown>;
 
   beforeEach(() => {
     mockUserRepository = {
@@ -35,10 +37,15 @@ describe("DataExportService", () => {
       find: jest.fn(),
     };
 
+    mockTransactionLifecycleRepository = {
+      find: jest.fn().mockResolvedValue([]),
+    };
+
     (AppDataSource.getRepository as jest.Mock).mockImplementation((entity) => {
       if (entity === User) return mockUserRepository;
       if (entity === Contact) return mockContactRepository;
       if (entity === RefreshToken) return mockRefreshTokenRepository;
+      if (entity === TransactionLifecycle) return mockTransactionLifecycleRepository;
       return null;
     });
 
@@ -129,6 +136,84 @@ describe("DataExportService", () => {
       expect(result.statistics.totalContacts).toBe(2);
       expect(result.statistics.totalSessions).toBe(2);
       expect(result.statistics.totalConversationEntries).toBe(3);
+    });
+
+    it("should preserve stable transaction IDs and canonical amounts", async () => {
+      const mockUser: Partial<User> = {
+        id: "user-123",
+        name: "testuser",
+        address: "GTEST123",
+        tokenType: "XLM",
+        role: "user",
+        isDeployed: false,
+        isFunded: false,
+        isEmailVerified: false,
+        createdAt: new Date("2024-01-01"),
+        updatedAt: new Date("2024-01-01"),
+      };
+
+      const txHash = "0123456789abcdef".repeat(4);
+      const mockTransaction: Partial<TransactionLifecycle> = {
+        id: "tx_001",
+        correlationId: txHash,
+        userId: "user-123",
+        operationType: "swap",
+        state: "submitted",
+        payload: {
+          from: "XLM",
+          to: "USDC",
+          amount: 100,
+          minDestAmount: 0.0000123,
+          slippageTolerance: 1.23456789,
+        },
+        metadata: {
+          estimatedOutput: 1.2345678,
+          canonicalAmount: "100.0000000",
+          canonicalMinDestAmount: "0.0000123",
+          txHash,
+        },
+        lastTransitionReason: null,
+        ledgerSequence: 123456,
+        confirmationDepth: 2,
+        finalityStatus: "CONFIRMING",
+        createdAt: new Date("2024-01-05T10:00:00Z"),
+        updatedAt: new Date("2024-01-05T10:05:00Z"),
+      };
+
+      mockUserRepository.findOne.mockResolvedValue(mockUser);
+      mockContactRepository.find.mockResolvedValue([]);
+      mockRefreshTokenRepository.find.mockResolvedValue([]);
+      mockTransactionLifecycleRepository.find.mockResolvedValue([
+        mockTransaction,
+      ]);
+      (memoryStore.get as jest.Mock).mockReturnValue([]);
+
+      const result = await dataExportService.exportUserData("user-123");
+      const exported = result.transactionHistory[0];
+
+      expect(mockTransactionLifecycleRepository.find).toHaveBeenCalledWith({
+        where: { userId: "user-123" },
+        order: { createdAt: "DESC", id: "DESC" },
+      });
+      expect(exported.id).toBe("tx_001");
+      expect(exported.correlationId).toBe(txHash);
+      expect(exported.transactionHash).toBe(txHash);
+      expect(exported.payload?.amount).toBe("100.0000000");
+      expect(exported.payload?.minDestAmount).toBe("0.0000123");
+      expect(exported.payload?.slippageTolerance).toBe(1.23456789);
+      expect(exported.metadata?.estimatedOutput).toBe("1.2345678");
+      expect(exported.metadata?.canonicalAmount).toBe("100.0000000");
+      expect(exported.metadata?.canonicalMinDestAmount).toBe("0.0000123");
+      expect(result.statistics.totalTransactionHistory).toBe(1);
+
+      const roundTripped = JSON.parse(JSON.stringify(result));
+      expect(roundTripped.transactionHistory[0].id).toBe("tx_001");
+      expect(roundTripped.transactionHistory[0].payload.amount).toBe(
+        "100.0000000"
+      );
+      expect(roundTripped.transactionHistory[0].metadata.canonicalAmount).toBe(
+        "100.0000000"
+      );
     });
 
     it("should handle user with no contacts", async () => {
@@ -565,6 +650,68 @@ describe("DataExportService", () => {
 
       dataExportService.clearUserExports("user-A");
       expect(await dataExportService.getExportJob(job.id, "user-A")).toBeNull();
+    });
+
+    describe("purgeExpiredExports (#1275)", () => {
+      it("purges a completed export job older than the retention window", async () => {
+        const job = await dataExportService.requestAsyncExport("user-A");
+
+        const oneHourAfterCompletion = new Date(
+          Date.parse(job.completedAt as string) + 60 * 60 * 1000
+        );
+        const purged = dataExportService.purgeExpiredExports(
+          30 * 60 * 1000,
+          oneHourAfterCompletion
+        );
+
+        expect(purged).toEqual([job.id]);
+        expect(await dataExportService.getExportJob(job.id, "user-A")).toBeNull();
+      });
+
+      it("does not purge a job still within the retention window (boundary)", async () => {
+        const job = await dataExportService.requestAsyncExport("user-A");
+
+        const justBeforeExpiry = new Date(
+          Date.parse(job.completedAt as string) + 29 * 60 * 1000
+        );
+        const purged = dataExportService.purgeExpiredExports(
+          30 * 60 * 1000,
+          justBeforeExpiry
+        );
+
+        expect(purged).toEqual([]);
+        expect(await dataExportService.getExportJob(job.id, "user-A")).not.toBeNull();
+      });
+
+      it("only purges jobs past the window, leaving others in place", async () => {
+        const oldJob = await dataExportService.requestAsyncExport("user-A");
+        const freshJob = await dataExportService.requestAsyncExport("user-A");
+
+        const oldCompletedAt = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+        (dataExportService as unknown as { exportJobs: Map<string, { completedAt: string }> })
+          .exportJobs.get(oldJob.id)!.completedAt = oldCompletedAt;
+
+        const purged = dataExportService.purgeExpiredExports(30 * 60 * 1000);
+
+        expect(purged).toEqual([oldJob.id]);
+        expect(await dataExportService.getExportJob(oldJob.id, "user-A")).toBeNull();
+        expect(await dataExportService.getExportJob(freshJob.id, "user-A")).not.toBeNull();
+      });
+
+      it("leaves a job with an unparseable timestamp alone rather than guessing", async () => {
+        const job = await dataExportService.requestAsyncExport("user-A");
+        (dataExportService as unknown as { exportJobs: Map<string, { completedAt: string }> })
+          .exportJobs.get(job.id)!.completedAt = "not-a-date";
+
+        const purged = dataExportService.purgeExpiredExports(0);
+
+        expect(purged).toEqual([]);
+        expect(await dataExportService.getExportJob(job.id, "user-A")).not.toBeNull();
+      });
+
+      it("returns an empty array when there are no export jobs", () => {
+        expect(dataExportService.purgeExpiredExports(1000)).toEqual([]);
+      });
     });
   });
 });

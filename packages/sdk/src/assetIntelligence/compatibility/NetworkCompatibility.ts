@@ -6,6 +6,7 @@
 import { Asset, Network, CompatibilityResult, CompatibilityContext } from '../core/types';
 import type { AbortSignalLike } from '../../types';
 import { throwIfAborted } from '../../abort';
+import { parseAssetCompatibilityMetadata } from './metadataSchema';
 
 export interface NetworkRule {
   network: Network;
@@ -84,6 +85,10 @@ export class NetworkCompatibility {
 
     const reasons: string[] = [];
     const warnings: string[] = [];
+    if (context.metadata !== undefined) {
+      const metadata = parseAssetCompatibilityMetadata(context.metadata);
+      if (!metadata.networks.includes(context.network)) reasons.push(`Metadata does not support network ${context.network}`);
+    }
 
     // Check if asset network matches context network
     if (asset.network !== context.network) {
@@ -100,12 +105,28 @@ export class NetworkCompatibility {
       reasons.push(`Issuer ${asset.issuer} is blocked on network ${context.network}`);
     }
 
-    // Check required features (would need metadata)
-    // TODO: Implement feature checking when metadata is available
+    const featureSupport: NonNullable<CompatibilityResult['featureSupport']> = {};
+    const metadata = context.networkMetadata;
+    const features = metadata && typeof metadata === 'object' && metadata.network === context.network
+      && metadata.features && typeof metadata.features === 'object' && !Array.isArray(metadata.features)
+      ? metadata.features : undefined;
+    for (const feature of rule.requiredFeatures) {
+      const value = features && Object.prototype.hasOwnProperty.call(features, feature)
+        ? features[feature] : undefined;
+      if (value === true) featureSupport[feature] = 'supported';
+      else if (value === false) {
+        featureSupport[feature] = 'unsupported';
+        reasons.push(`Required feature ${feature} is unsupported on network ${context.network}`);
+      } else {
+        featureSupport[feature] = 'unknown';
+        warnings.push(`Support for required feature ${feature} is unknown on network ${context.network}`);
+      }
+    }
 
     const compatible = reasons.length === 0;
 
     return {
+      featureSupport,
       compatible,
       reasons,
       warnings,

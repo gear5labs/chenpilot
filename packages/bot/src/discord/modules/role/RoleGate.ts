@@ -9,6 +9,19 @@ export interface RoleGate {
   requireAll?: boolean;
   allowAdminOverride?: boolean;
   customCheck?: (userId: string, roles: string[]) => Promise<boolean>;
+  /**
+   * When true, the command is only available inside a guild. A direct-message
+   * invocation is rejected before role evaluation instead of being checked
+   * against roles fetched for an empty guild ID.
+   */
+  guildOnly?: boolean;
+  /**
+   * When true, the command's result is sensitive (e.g. balances, transaction
+   * details) and must go through DiscordAdapter's private-delivery fallback
+   * chain instead of a plain reply, even if the current channel can't
+   * deliver an ephemeral response.
+   */
+  sensitiveResult?: boolean;
 }
 
 export interface RoleCacheEntry {
@@ -100,6 +113,29 @@ export class RoleGate {
   getRequiredRoles(command: string): string[] {
     const gate = this.gates.get(command);
     return gate?.requiredRoles || [];
+  }
+
+  /**
+   * Get the registered gate definition for a command, if any.
+   */
+  getGate(command: string): RoleGate | undefined {
+    return this.gates.get(command);
+  }
+
+  /**
+   * Whether a command is declared guild-only. Commands with no registered
+   * gate, or a gate that doesn't opt into guildOnly, are available in DMs.
+   */
+  isGuildOnly(command: string): boolean {
+    return Boolean(this.gates.get(command)?.guildOnly);
+  }
+
+  /**
+   * Whether a command's result is declared sensitive and must be delivered
+   * through the private-delivery fallback chain.
+   */
+  hasSensitiveResult(command: string): boolean {
+    return Boolean(this.gates.get(command)?.sensitiveResult);
   }
 
   /**

@@ -40,9 +40,13 @@ npm install @chen-pilot/sdk-core
 
 ## Requirements
 
-- **TypeScript** `>= 4.5.2` (declared as a `peerDependency`; CI compiles the
-  published declarations and a fixture consumer against that minimum —
-  see `node scripts/repo/check-ts-compat.mjs`)
+- **TypeScript** `>= 4.5.2` — optional. Declared as a `peerDependency` for
+  consumers who do author in TypeScript (CI compiles the published
+  declarations and a fixture consumer against that minimum — see
+  `node scripts/repo/check-ts-compat.mjs`), but `peerDependenciesMeta`
+  marks it optional: the published package is pre-compiled JavaScript
+  (`dist/index.js`), nothing under `src` imports `typescript` at runtime,
+  and a plain-JS consumer without it installed sees no unmet-peer warning.
 - Node.js 18+
 
 ## Quick Start
@@ -87,6 +91,42 @@ const result = await provider.signTransaction({
 
 console.log("Signature:", result.signature);
 ```
+
+### Reviewing a transaction before authorization
+
+`inspectTransaction()` is a read-only review API for providers that support it.
+It does not connect to a provider, request user authorization, mutate the
+request, or produce a signature. Use the optional provider capability to
+discover support:
+
+```typescript
+const capabilities = provider.getCapabilities();
+
+if (capabilities.supportsTransactionInspection) {
+  const review = await provider.inspectTransaction(request);
+  console.log(review.operations);
+  console.log(review.destinations);
+}
+```
+
+The API supports Bitcoin outputs, Stellar operations, and Starknet invocations.
+Each operation includes a chain-specific `type`, copied `details`, and an
+optional `destination`. The top-level `destinations` array contains all
+operation destinations in order. Returned details are independent copies and
+must not be used as a signing request.
+
+`inspectTransaction()` is optional for compatibility with provider
+implementations created before this API. Use `TypeGuards.isTransactionInspectingProvider`
+when accepting an untyped provider. An omitted
+`supportsTransactionInspection` capability is treated as unknown, while an
+explicit `false` means the operation is unavailable.
+
+Failures use the existing provider error contract:
+
+- `InvalidTransactionError` for missing or malformed transaction data.
+- `UnsupportedChainError` when the provider does not support the chain.
+- `UnsupportedOperationError` when capability explicitly disables inspection.
+- An `AbortError` when the optional signal is already aborted.
 
 ### Using the SDK Builder
 
@@ -169,17 +209,28 @@ for (const approval of preview.approvalRequirements) {
 }
 ```
 
-Submit signed transactions with idempotency:
+Submit a signed transaction and confirm it separately. Submission (did the
+network accept the envelope?) and confirmation (did the ledger include it,
+and with what result?) are distinct states, and `submit`/`confirm` return
+distinct types for them -- unlike the legacy, deprecated `execute`, whose
+result type claims a decoded value even while `status` is still `PENDING`:
 
 ```typescript
-const execution = await client.execute({
+const submission = await client.submit({
   contractId: "CCONTRACT...",
   method: "withdraw",
   signedTransactionXdr: signedEnvelope,
   idempotencyKey: "withdraw:user-123:request-456",
 });
+console.log(submission.status, submission.hash); // e.g. "PENDING", "abcd..."
 
-console.log(execution.status, execution.hash);
+// Poll with your own backoff policy; NOT_FOUND means "not yet", not "never".
+const confirmation = await client.confirm(submission.hash!, {
+  decoder: (v) => String(v),
+});
+if (confirmation.status === "SUCCESS") {
+  console.log(confirmation.decoded);
+}
 ```
 
 ## Provider Types
@@ -322,6 +373,29 @@ structured `error.details`. Agent failures surface as `AgentRequestError` with
 a **registered** code (e.g. `AGENT_SESSION_EXPIRED`, `TRANSPORT_ERROR`,
 `RATE_LIMITED`) rather than ad-hoc `HTTP_<status>` strings; malformed agent
 responses surface as `AgentBadResponseError` with code `AGENT_BAD_RESPONSE`.
+Agent queries, Horizon offer reads, Soroban execution-log reads (including
+batches), ContractClient RPC calls, and Asset Intelligence metadata requests normalize transport failures
+as `ProviderError` (an `SdkError`). Its `cause` retains the original error;
+`details.provider`, `details.operation`, and optional `details.httpStatus`
+retain provider context.
+
+| Code | Recoverable | Meaning |
+| --- | --- | --- |
+| `PROVIDER_TIMEOUT` | true | Request deadline, transport timeout, or HTTP 408/504 |
+| `PROVIDER_CONNECTION_RESET` | true | Connection reset, including nested Node/undici causes |
+| `PROVIDER_RATE_LIMITED` | true | HTTP 429 |
+| `PROVIDER_CANCELLED` | false | Caller cancellation; `name` remains `AbortError` |
+| `PROVIDER_UNAVAILABLE` | true | Other network connection failures |
+| `PROVIDER_FAILURE` | false | Unclassified failure; retry safety is unknown |
+
+Horizon retains `PROVIDER_UNAVAILABLE` for other 5xx responses and
+`PROVIDER_REQUEST_ERROR` for permanent HTTP request failures. Agent malformed
+JSON remains `AGENT_BAD_RESPONSE`. Recoverable transport conditions permit
+retrying reads with backoff; retrying writes still requires idempotency or
+reconciliation. Horizon applies its retry policy to recoverable errors within
+one total deadline. Agent queries apply their retry policy to recoverable
+transport errors using the same idempotency key; ordinary HTTP 5xx responses
+retain their existing retry policy.
 
 ```typescript
 import {
@@ -362,7 +436,7 @@ Every public network method accepts an optional `signal` (any
 `AbortSignalLike`, including a native `AbortController.signal`). When a caller
 cancels, the SDK guarantees a **single, consistent abort contract**:
 
-- Cancellation rejects with an error whose `name === "AbortError"`.
+- Cancellation rejects with `ProviderError`, code `PROVIDER_CANCELLED`, whose `name === "AbortError"`.
 - The error is never retried and never wrapped in an SDK request error such as
   `AgentRequestError`, so `instanceof AgentRequestError` is `false` for aborts.
 - Cancelling before dispatch rejects immediately without touching the network;
@@ -381,7 +455,7 @@ try {
   await client.query({ userId, query: "hello", signal: controller.signal });
 } catch (error) {
   if (isAbortError(error)) {
-    // Caller cancelled (or the request timed out) — not a request failure.
+    // Caller cancelled.
   } else {
     throw error;
   }
@@ -391,8 +465,58 @@ try {
 controller.abort();
 ```
 
-> A timeout is implemented as an internal abort and therefore also surfaces as
-> an `AbortError`; treat timeouts and explicit cancellation the same way.
+Timeouts now use `PROVIDER_TIMEOUT`, distinct from caller cancellation. The
+supported adapters pass a signal to the transport and settle promptly even if
+the transport ignores it. Late results are discarded and late rejections are
+consumed. Cancellation covers response body reads as well as HTTP headers.
+Asset Intelligence read and price methods accept `{ signal, deadlines }`;
+metadata, trust, and compatibility deadlines default to 5,000 ms. Explicit
+deadlines must be finite and greater than zero. Cancelled or timed-out provider
+results do not populate asset caches. Cancelling a caller waiting on a shared
+remote cache lookup does not cancel other callers' lookup.
+
+### Asset compatibility metadata
+
+The published contract is [asset-compatibility.v1.schema.json](schemas/asset-compatibility.v1.schema.json),
+included in the package. `parseAssetCompatibilityMetadata(input)` validates it
+before network/version checks. Required fields are `schemaVersion` (a strict
+`major.minor.patch` string), `networks` (a nonempty unique list of supported
+networks), and `versions` (a nonempty map of component names to `{ version,
+features }`). Component versions use numeric `major.minor.patch`; feature names
+must be nonempty and unique. An empty feature list explicitly declares none.
+
+```typescript
+const metadata = parseAssetCompatibilityMetadata({
+  schemaVersion: '1.0.0',
+  networks: ['testnet'],
+  versions: {
+    sdk: { version: '2.1.0', features: ['soroban_support', 'asset_intelligence'] },
+  },
+  extensions: { 'example.provider': { region: 'eu' } },
+});
+await new VersionCompatibility().checkMetadata('sdk', metadata);
+await intelligence.checkCompatibility(asset, { network: 'testnet', metadata });
+```
+
+Minor/patch releases within major 1 may add optional fields. Unknown fields and
+the optional `extensions` object are preserved without changing check behavior.
+New required fields or changed semantics require a new major. Unknown majors
+fail closed with `CompatibilityMetadataError`, code
+`UNSUPPORTED_COMPATIBILITY_SCHEMA`; malformed inputs use
+`INVALID_COMPATIBILITY_METADATA`. Metadata-aware orchestrator checks bypass
+compatibility caching so an earlier declaration cannot mask changed metadata.
+Missing component declarations are incompatible. Existing calls without
+versioned metadata keep their previous behavior. Current and additive future
+fixtures are validated by the SDK provider-contract CI workflow.
+
+### Concurrent remote asset cache reads
+
+Asset Intelligence shares one in-flight L3 lookup per canonical cache key
+(network, asset identity, and data type) within each cache instance. Successful
+hits are promoted once; misses and failures release the shared promise so a
+later request can retry. Remote failures retain the cache's best-effort `null`
+result. Remote hit/miss/error counters count provider lookups, rather than the
+number of waiting callers.
 
 ## Provider Discovery and Selection
 
@@ -739,3 +863,63 @@ ISC
 ## Contributing
 
 See [CONTRIBUTING.md](../../CONTRIBUTING.md) for contribution guidelines.
+
+## Asset cache observation and ownership semantics
+
+`AssetCache.set()` snapshots data using `structuredClone`; each `get()` returns
+a new deep copy, including nested arrays. Mutating input or returned data cannot
+change a cached observation. Values must be structured-cloneable; unsupported
+values reject before storage. Cyclic values work locally but cannot be serialized
+to persistent JSON or remote JSON. Remote serialization errors remain best effort.
+
+`AssetData.lastUpdated` is the observation timestamp, in milliseconds, and must be
+finite and non-negative. Cache entries carry it as `observationVersion`. Writes
+older than a known/stored observation are ignored. Equal timestamps are accepted
+in invocation order. Reads, promotions and writes are serialized per key within
+one `AssetCache` instance; a failed operation does not block later operations.
+Persistent files also reject older versions. Persistent directories should have
+a single process writer. Shared remote providers must atomically compare
+`observationVersion` and reject older writes in their `set` implementation; the
+HTTP adapter sends this field and `X-Cache-Observation-Version` for the server to
+enforce. Client-side ordering alone does not fence independent clients. If a
+remote fence cannot be read, the local write proceeds and the remote write is
+skipped. This increments the remote error count.
+
+`invalidatePattern(pattern)` accepts a non-empty, case-sensitive **literal
+substring of the generated cache key**. Keys are currently hashed: use
+`CacheKey.forDataType(asset, type)` for an exact key, not an asset symbol.
+There are no wildcards or regular expressions; `*` and `.*` are literal text.
+Only enumerated matching keys are deleted, never the whole remote store.
+Persistent entries now store their original key. Legacy files without a verifiable
+key or enumeration/deletion failures produce `complete: false` for the affected
+tier. Migrate legacy directories by explicitly clearing the cache. Remote providers
+may implement `keys(): Promise<string[]>`, enumerating only their cache namespace.
+Providers without it (including the built-in HTTP adapter) invalidate known matches
+but report `remote: false`, since remote-only keys cannot be proven absent.
+
+`NetworkCompatibility.checkCompatibility` accepts
+`context.networkMetadata = { network, features: Record<string, boolean> }`.
+The metadata network must match the context network. Each required feature is
+reported in `result.featureSupport`: `true` is `supported`; `false` is
+`unsupported` and adds an incompatibility reason. Missing declarations, malformed
+values, inherited properties, and metadata for another network are `unknown` and
+add warnings without independently rejecting compatibility. Unrelated features
+are ignored. Existing network, operation and issuer rules still apply.
+`AssetIntelligence.checkCompatibility` evaluates explicit metadata on every call
+and returns feature results without reading or populating the metadata-free
+compatibility result cache.
+
+## Offline signing session expiry
+
+`expiresAt` is an optional absolute epoch timestamp in milliseconds. A session
+expires when `now >= expiresAt`; without a deadline it does not expire.
+`OfflineSigningCoordinator.cleanup(now?)` removes partial signatures and marks
+the session permanently expired. It returns true for expired sessions. Call it
+from an application maintenance loop to clean up idle coordinators; the SDK
+does not install background timers. Bundle reads, review, signature collection,
+completion checks, and finalization also perform cleanup lazily.
+Late responses cannot revive an expired coordinator, even if the clock moves
+backward. Results finalized before expiry are retained and repeated finalization
+returns the original result. The caller owns disposal of completed results.
+Standalone bundle functions do not own or clean up application session storage.
+

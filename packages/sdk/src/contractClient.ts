@@ -1,6 +1,7 @@
 import { SorobanNetwork } from "./types";
 import type { AbortSignalLike } from "./types";
-import { throwIfAborted } from "./abort";
+import { abortableWait, throwIfAborted } from "./abort";
+import { ProviderError, providerFetch } from './providerErrors';
 import {
   NetworkIdentityVerifier,
   NetworkIdentityVerifierConfig,
@@ -160,6 +161,50 @@ export interface ExecutionResult<TDecoded> extends ContractResult<TDecoded> {
   idempotencyKey: string;
 }
 
+/**
+ * The outcome of handing a signed envelope to `sendTransaction` (#1231).
+ *
+ * Deliberately **not** a {@link ContractResult}: `sendTransaction`'s RPC
+ * response never carries a contract return value, no matter what `status` it
+ * reports, because the transaction has not been included in a ledger yet.
+ * `submit` only ever tells you the network accepted (or didn't accept) the
+ * envelope for inclusion -- nothing here is a statement about whether the
+ * contract call itself succeeded. For that, poll `confirm(hash)`.
+ */
+export interface SubmissionResult {
+  hash: string | null;
+  /**
+   * `PENDING`: accepted, not yet included. `DUPLICATE`: an identical
+   * envelope is already pending (not an error). `TRY_AGAIN_LATER`: the
+   * network asked for a retry, unrelated to this envelope's validity.
+   * `ERROR`: rejected outright (e.g. failed simulation/auth) -- confirming
+   * this hash will never produce a different answer.
+   */
+  status: "PENDING" | "DUPLICATE" | "TRY_AGAIN_LATER" | "ERROR";
+  idempotencyKey: string;
+  /** Present only when `status` is `ERROR`: the XDR of why it was rejected. */
+  errorResultXdr: string | null;
+}
+
+/**
+ * The outcome of a confirmed (or definitively not-found) transaction,
+ * obtained by polling `getTransaction` for a hash `submit` returned (#1231).
+ *
+ * Unlike {@link SubmissionResult}, this *is* a {@link ContractResult}:
+ * `decoded`/`compatibility` only mean something once the ledger has actually
+ * included the transaction, which is exactly what `status` here confirms.
+ */
+export interface ConfirmationResult<TDecoded> extends ContractResult<TDecoded> {
+  hash: string;
+  status: "SUCCESS" | "FAILED" | "NOT_FOUND";
+}
+
+export interface ConfirmOptions<TDecoded> {
+  decoder?: ResultDecoder<TDecoded>;
+  resultSpec?: ResultSpec;
+  signal?: AbortSignalLike;
+}
+
 export interface ContractMethodSpec<
   Args extends readonly unknown[] = readonly unknown[],
   Result = unknown,
@@ -262,28 +307,30 @@ export class ContractClient {
   async query<TDecoded = unknown>(
     request: QueryRequest<TDecoded>
   ): Promise<ContractResult<TDecoded>> {
+    throwIfAborted(request.signal);
     this.validateCall(request);
-    await this.assertNetworkIdentity(true, false);
+    await abortableWait(this.assertNetworkIdentity(true, false), request.signal);
     const raw = await this.rpc("getLedgerEntries", {
       keys: [this.ledgerEntryKey(request.contractId, request.method, request.args)],
-    });
-    return this.toContractResult(raw, request.decoder, request.resultSpec);
+    }, {}, request.signal);
+    return this.toContractResult(raw, request.decoder, request.resultSpec, request.signal);
   }
 
   async simulate<TDecoded = unknown>(
     request: SimulationRequest<TDecoded>
   ): Promise<SimulationResult<TDecoded>> {
+    throwIfAborted(request.signal);
     this.validateCall(request);
-    await this.assertNetworkIdentity(true, false);
+    await abortableWait(this.assertNetworkIdentity(true, false), request.signal);
     const raw = await this.rpc<Record<string, unknown>>("simulateTransaction", {
       transaction: request.transactionXdr,
       contractId: request.contractId,
       method: request.method,
       args: request.args ?? [],
       sourceAccount: request.sourceAccount,
-    });
+    }, {}, request.signal);
 
-    const base = await this.toContractResult(raw, request.decoder, request.resultSpec);
+    const base = await this.toContractResult(raw, request.decoder, request.resultSpec, request.signal);
     const authEntries = extractArray(raw, ["result", "auth"]);
     const feeEstimate = extractFeeEstimate(raw);
     const warnings = extractWarnings(raw);
@@ -302,6 +349,13 @@ export class ContractClient {
     };
   }
 
+  /**
+   * @deprecated Conflates submission with confirmation: for a `PENDING`
+   * result, `decoded`/`compatibility` describe a `sendTransaction` response
+   * that has no return value, not the contract call's actual outcome (#1231).
+   * Call {@link submit} then poll {@link confirm} with its `hash` instead.
+   * Kept, unchanged, for existing callers.
+   */
   async execute<TDecoded = unknown>(
     request: ExecuteRequest<TDecoded>
   ): Promise<ExecutionResult<TDecoded>> {
@@ -336,6 +390,80 @@ export class ContractClient {
     };
   }
 
+  /**
+   * Hands a signed envelope to `sendTransaction`. Returns only what the
+   * network said about *accepting* it -- never a decoded value or a
+   * compatibility report, because neither means anything until the
+   * transaction is actually included in a ledger (#1231). Follow with
+   * {@link confirm} once you have the returned `hash`.
+   */
+  async submit(request: ExecuteRequest<unknown>): Promise<SubmissionResult> {
+    this.validateCall(request);
+    throwIfAborted(request.signal);
+    if (!request.signedTransactionXdr) {
+      throw new Error("signedTransactionXdr is required for submission");
+    }
+
+    // Submissions are irreversible — always re-discover the network identity
+    // so a stale discovery cache can never mask a changed endpoint.
+    await this.assertNetworkIdentity(true, true);
+
+    const idempotencyKey =
+      request.idempotencyKey ??
+      this.defaultIdempotencyKey ??
+      createIdempotencyKey(request);
+
+    const raw = await this.rpc<Record<string, unknown>>(
+      "sendTransaction",
+      { xdr: request.signedTransactionXdr },
+      { "Idempotency-Key": idempotencyKey },
+      request.signal
+    );
+
+    return {
+      hash: extractString(raw, "hash"),
+      status: normalizeSubmissionStatus(extractString(raw, "status")),
+      idempotencyKey,
+      errorResultXdr: extractString(raw, "errorResultXdr"),
+    };
+  }
+
+  /**
+   * Polls `getTransaction` once for `hash` and reports the ledger's verdict.
+   * `NOT_FOUND` means not yet included (or never will be) -- it is on the
+   * caller to decide how long to keep polling, since that policy differs by
+   * context (a wallet UI vs. a backend job). `decoded`/`compatibility` are
+   * only populated for `SUCCESS`; for `FAILED`/`NOT_FOUND` `decoded` is
+   * `undefined` because there is no return value to decode.
+   */
+  async confirm<TDecoded = unknown>(
+    hash: string,
+    options: ConfirmOptions<TDecoded> = {}
+  ): Promise<ConfirmationResult<TDecoded>> {
+    throwIfAborted(options.signal);
+
+    const raw = await this.rpc<Record<string, unknown>>(
+      "getTransaction",
+      { hash },
+      {},
+      options.signal
+    );
+
+    const status = normalizeConfirmationStatus(extractString(raw, "status"));
+    if (status !== "SUCCESS") {
+      return {
+        raw,
+        decoded: undefined as TDecoded,
+        compatibility: await this.checkCompatibility(),
+        hash,
+        status,
+      };
+    }
+
+    const base = await this.toContractResult(raw, options.decoder, options.resultSpec);
+    return { ...base, hash, status };
+  }
+
   bind<TSpec extends ContractSpec>(spec: TSpec): ContractBinding<TSpec> {
     const binding: Partial<Record<keyof TSpec, unknown>> = {};
 
@@ -366,7 +494,8 @@ export class ContractClient {
   private async toContractResult<TDecoded>(
     raw: unknown,
     decoder?: ResultDecoder<TDecoded>,
-    resultSpec?: ResultSpec
+    resultSpec?: ResultSpec,
+    signal?: AbortSignalLike
   ): Promise<ContractResult<TDecoded>> {
     const decoded = (decoder ?? identityDecoder<TDecoded>)(extractReturnValue(raw));
 
@@ -380,7 +509,7 @@ export class ContractClient {
     return {
       raw,
       decoded,
-      compatibility: await this.checkCompatibility(),
+      compatibility: await this.checkCompatibility(signal),
     };
   }
 
@@ -391,12 +520,12 @@ export class ContractClient {
     signal?: AbortSignalLike
   ): Promise<T> {
     throwIfAborted(signal);
-    const response = await this.fetcher(this.rpcUrl, {
+    const response = await providerFetch(transportSignal => this.fetcher(this.rpcUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-      signal: signal as AbortSignal | undefined,
-    });
+      signal: transportSignal,
+    }), { provider: this.rpcUrl, operation: method, signal });
 
     if (!response.ok) {
       throw new Error(`RPC HTTP ${response.status}: ${response.statusText}`);
@@ -412,7 +541,8 @@ export class ContractClient {
     return payload.result;
   }
 
-  private async checkCompatibility(): Promise<CompatibilityReport> {
+  private async checkCompatibility(signal?: AbortSignalLike): Promise<CompatibilityReport> {
+    throwIfAborted(signal);
     const warnings: string[] = [];
     const compatibleNetworks = this.compatibility?.supportedNetworks;
     let compatible = !compatibleNetworks || compatibleNetworks.includes(this.network);
@@ -426,7 +556,7 @@ export class ContractClient {
       (this.compatibility?.minProtocolVersion ||
         this.compatibility?.maxProtocolVersion)
     ) {
-      await this.loadProtocolVersion();
+      await this.loadProtocolVersion(signal);
     }
 
     if (
@@ -459,14 +589,15 @@ export class ContractClient {
     };
   }
 
-  private async loadProtocolVersion(): Promise<void> {
+  private async loadProtocolVersion(signal?: AbortSignalLike): Promise<void> {
     try {
-      const raw = await this.rpc<Record<string, unknown>>("getNetwork", {});
+      const raw = await this.rpc<Record<string, unknown>>("getNetwork", {}, {}, signal);
       const version = raw["protocolVersion"] ?? raw["protocol_version"];
       if (version !== undefined) {
         this.protocolVersion = Number(version);
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof ProviderError) throw error;
       this.protocolVersion = undefined;
     }
   }
@@ -637,6 +768,30 @@ function normalizeExecutionStatus(
 ): ExecutionResult<unknown>["status"] {
   if (value === "PENDING" || value === "SUCCESS" || value === "FAILED") return value;
   return "UNKNOWN";
+}
+
+function normalizeSubmissionStatus(
+  value: string | null
+): SubmissionResult["status"] {
+  if (
+    value === "PENDING" ||
+    value === "DUPLICATE" ||
+    value === "TRY_AGAIN_LATER" ||
+    value === "ERROR"
+  ) {
+    return value;
+  }
+  // An RPC that reports something unrecognized is treated as ERROR, not
+  // PENDING: assuming "still pending" for an unknown status could leave a
+  // caller polling a hash that was never actually accepted.
+  return "ERROR";
+}
+
+function normalizeConfirmationStatus(
+  value: string | null
+): ConfirmationResult<unknown>["status"] {
+  if (value === "SUCCESS" || value === "FAILED") return value;
+  return "NOT_FOUND";
 }
 
 function createIdempotencyKey(request: ExecuteRequest): string {

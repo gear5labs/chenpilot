@@ -121,6 +121,10 @@ interface RoleGate {
   requireAll?: boolean;
   allowAdminOverride?: boolean;
   customCheck?: (userId: string, roles: string[]) => Promise<boolean>;
+  /** Guild-only commands reject a DM invocation before role evaluation. */
+  guildOnly?: boolean;
+  /** Route this command's result through the private-delivery fallback chain. */
+  sensitiveResult?: boolean;
 }
 
 interface RoleCacheEntry {
@@ -131,6 +135,43 @@ interface RoleCacheEntry {
   ttl: number;
 }
 ```
+
+A command's guild availability is declared on its gate, not inferred from the
+interaction. `DiscordAdapter.handleCommandInteraction` checks
+`roleGate.isGuildOnly(commandName)` first: a `guildOnly: true` gate invoked
+from a DM (`interaction.guildId === null`) is rejected immediately with a
+private (`ephemeral: true`) notice, before `checkGate()` ever runs and before
+an empty guild ID is substituted into role lookup. A command with no
+registered gate, or a gate with `guildOnly` unset/false, remains available in
+DMs, matching prior behavior.
+
+### Gateway Readiness
+
+`DiscordAdapter.getReadinessState()` exposes the client's lifecycle state for
+operators gating bot-dependent workflows:
+
+- `starting` — constructed, login not yet confirmed by the gateway.
+- `ready` — the gateway's `ready` event fired (also reached again via
+  `shardResume`/`shardReady` after a reconnect).
+- `degraded` — a previously-ready shard disconnected or is reconnecting
+  (`shardDisconnect`/`shardReconnecting`).
+- `stopped` — `stop()` was called and the client was destroyed; no later
+  gateway event can move the adapter out of `stopped`.
+
+The state never reports `ready` before the gateway's `ready` event fires,
+regardless of how long `client.login()` takes.
+
+### Private Delivery Fallback for Sensitive Results
+
+A command's gate can opt into `sensitiveResult: true` when its output (balances,
+transaction details, …) must never be posted publicly. `DiscordAdapter.deliverSensitiveResult`
+tries, in order, until one succeeds:
+
+1. **`ephemeral_reply`** — an ephemeral interaction reply; private in any channel type, the normal path.
+2. **`direct_message`** — if the ephemeral reply itself fails (e.g. the interaction's webhook token
+   expired because a background job finished after the ~15-minute response window), DM the user directly.
+3. **`redacted_notice`** — if the DM also fails (the user has DMs closed), post a notice in the
+   original channel that never includes the sensitive content, asking the user to enable DMs and retry.
 
 ## Command Module
 
@@ -193,6 +234,15 @@ export interface DiscordCommandDto {
 
 - **Optional Values**: Missing or explicitly `null`/`undefined` optional options map to `null` with `isOptional: true`.
 - **Validation Errors**: Unsupported option types throw `CommandOptionValidationError` with code `UNSUPPORTED_OPTION_TYPE`; invalid values throw `INVALID_OPTION_VALUE`; malformed subcommand groups throw `MALFORMED_SUBCOMMAND_STRUCTURE`. The adapter intercepts these errors and responds with an ephemeral user notice.
+
+### Error and Secret Redaction
+
+Interaction and backend exceptions pass through the shared
+`observability/redaction` boundary before operator logging or user-facing
+replies. Raw exception objects, payloads, recipient/destination values,
+private keys, bearer tokens, and Stellar secret keys must not be emitted to
+Discord replies or console logs. The stable user-facing fallback is a generic
+error message, while logs retain only a redacted message and error class.
 
 ### Interaction Deferral & Response Window Lifecycle
 
@@ -378,6 +428,30 @@ class RoleCache {
 
 The Discord adapter uses a bounded in-memory audit sink by default. Set `moderationAuditFilePath` to append non-allow moderation records as JSONL across restarts, or provide `moderationAuditSink` to use another sink (it takes precedence over the file path). Audit sink errors are swallowed by the policy engine and do not change enforcement decisions. JSONL files are append-only and are not automatically pruned or rotated; operators must set access controls and apply their own archival and retention policy.
 
+### Workflow Confirmation Persistence Across Restarts
+
+`StateMachineEngine` (`packages/bot/src/discord/stateMachine/engine.ts`) keeps instances in memory
+by default via `InMemoryInstanceStore` — nothing survives a restart, matching the engine's original
+behavior. Pass a durable `StateMachineInstanceStore` to the constructor to change that:
+
+```typescript
+interface StateMachineInstanceStore {
+  save(instance: StateMachineInstance): Promise<void>;
+  load(instanceId: string): Promise<StateMachineInstance | undefined>;
+  loadAll(): Promise<StateMachineInstance[]>;
+  delete(instanceId: string): Promise<void>;
+}
+```
+
+`packages/bot/src/discord/stateMachine/instanceStore.ts` also ships `JsonFileInstanceStore`, which
+persists each instance as one JSON file. The engine saves on `start()` and on every transition
+(including entering `AWAITING_CONFIRMATION`), and deletes on completion or cancellation. On process
+startup, call `engine.rehydrate()` after registering machines: it reloads every persisted instance
+whose machine is registered, restores it into memory, and re-arms its timeout (adjusted for time
+already elapsed) — so a high-risk workflow left `awaiting_confirmation` recovers its exact pending
+confirmation instead of silently losing it. An instance whose machine isn't registered on the
+rehydrating engine is left in the store untouched, not discarded, in case a later deploy registers it.
+
 ## Scam Detection Module
 
 ### Scam Detector
@@ -471,6 +545,23 @@ class DiscordBackendIntegration {
   ): Promise<WorkflowTransitionResult<TState>>;
 }
 ```
+
+### Bounded Retry and Cancellation
+
+`SafeBackendClient.executeCommand(command, input, userId, signal?)` only
+retries backend errors `shouldRetry()` classifies as transient (network
+errors, request timeouts, and HTTP 5xx) — permanent failures (4xx, validation)
+fail after a single attempt. Retries are bounded by `retryConfig.maxAttempts`
+with exponential backoff (capped at `maxDelayMs`), and a circuit breaker opens
+after repeated failures against an endpoint.
+
+Every attempt within one `executeCommand()` call reuses the same generated
+`X-Idempotency-Key` header value, so a backend that de-duplicates by that key
+never double-applies a retried transient failure's side effects. An optional
+`AbortSignal` can be passed to cancel in-flight retries (checked before each
+attempt and again after the backoff delay); a cancelled call rejects with a
+`CommandError` carrying `details.cancelled: true` instead of firing another
+request.
 
 ## Migration Strategy
 

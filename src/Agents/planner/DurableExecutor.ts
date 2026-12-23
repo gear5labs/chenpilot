@@ -49,6 +49,13 @@ import { createHash } from "crypto";
  * Compatibility Requirements:
  * - Fully backward compatible with executions created without a digest; legacy records default to unvalidated behavior.
  */
+import {
+  PlanQuoteValidationError,
+  PlanQuoteValidationOptions,
+  isPlanQuoteValidationError,
+  validatePlanQuotesForExecution,
+  validateStepQuotesForExecution,
+} from "./quoteValidation";
 
 export interface DurableExecutionResult {
   executionId: string;
@@ -74,7 +81,13 @@ export class DurableExecutor {
   private executionRepo = AppDataSource.getRepository(DurableExecution);
   private stepRepo = AppDataSource.getRepository(DurableStep);
 
-  constructor(private readonly clock: Clock = systemClock) {}
+  constructor(
+    private readonly clock: Clock = systemClock,
+    private readonly quoteValidationOptions: Omit<
+      PlanQuoteValidationOptions,
+      "clock"
+    > = {}
+  ) {}
 
   // ---------------------------------------------------------------------------
   // Internal safe-point guard
@@ -166,6 +179,17 @@ export class DurableExecutor {
         "Plan digest mismatch: the reviewed plan has been mutated."
       );
     }
+    // Fail closed if any quote attached to the plan is already invalid before persistence
+    await validatePlanQuotesForExecution(plan, {
+      clock: this.clock,
+      safetyBufferMs:
+        schedulerOptions?.quoteSafetyBufferMs ??
+        this.quoteValidationOptions.safetyBufferMs,
+      validateQuote:
+        schedulerOptions?.validateQuote ??
+        this.quoteValidationOptions.validateQuote,
+    });
+
     // Auto-detect parallelism: if any step declares explicit dependencies,
     // use the parallel scheduler; otherwise fall back to the sequential loop.
     const hasExplicitDeps = plan.steps.some(
@@ -177,7 +201,17 @@ export class DurableExecutor {
     execution.planId = plan.planId;
     execution.userId = userId;
     execution.status = ExecutionStatus.PENDING;
-    execution.context = { ...context, parallel: useParallel };
+    execution.context = {
+      ...context,
+      parallel: useParallel,
+      ...(plan.quote !== undefined ? { planQuote: plan.quote } : {}),
+      ...(plan.quoteDeadline !== undefined
+        ? { planQuoteDeadline: plan.quoteDeadline }
+        : {}),
+      ...(plan.quoteExpiresAt !== undefined
+        ? { planQuoteExpiresAt: plan.quoteExpiresAt }
+        : {}),
+    };
     execution.currentStepNumber = 1;
     execution.riskLevel = plan.riskLevel;
     execution.requiresApproval = plan.requiresApproval;
@@ -224,7 +258,12 @@ export class DurableExecutor {
 
     if (useParallel) {
       parallelScheduler
-        .run(savedExecution, plan, schedulerOptions)
+        .run(savedExecution, plan, {
+          clock: this.clock,
+          quoteSafetyBufferMs: this.quoteValidationOptions.safetyBufferMs,
+          validateQuote: this.quoteValidationOptions.validateQuote,
+          ...schedulerOptions,
+        })
         .catch((err) => {
           logger.error("Error in parallel background execution", {
             executionId: savedExecution.id,
@@ -478,16 +517,39 @@ export class DurableExecutor {
     this.emitUpdate(RealtimeEventType.AGENT_EXECUTION_STARTED, execution);
 
     try {
+      // Preflight quote check across remaining pending steps before executing
+      // the next step (prevents running earlier steps when a later concrete
+      // quote already expired, e.g. while awaiting approval).
+      const remainingSteps = execution.steps.filter(
+        (s) =>
+          s.status !== StepStatus.COMPLETED &&
+          s.status !== StepStatus.CANCELLED
+      );
+      if (remainingSteps.length > 0) {
+        await this.preflightRemainingQuotes(execution, remainingSteps);
+      }
+
       for (const step of execution.steps) {
         if (step.status === StepStatus.COMPLETED) continue;
 
         // Safe point: abort before touching this step if cancelled.
         await this.checkCancelled(executionId);
 
+        const budgetReason = this.getBudgetExhaustionReason(execution);
+        if (budgetReason) {
+          await this.failForBudgetExhaustion(execution, budgetReason);
+          return;
+        }
+
         execution.currentStepNumber = step.stepNumber;
         await this.executionRepo.save(execution);
 
         if (step.requiresApproval && !step.approvedAt) {
+          const approvalBudgetReason = this.getBudgetExhaustionReason(execution);
+          if (approvalBudgetReason) {
+            await this.failForBudgetExhaustion(execution, approvalBudgetReason);
+            return;
+          }
           step.status = StepStatus.AWAITING_APPROVAL;
           const ttlMinutes = 60; // Default 60 minutes for step approval
           const now = this.clock.now();
@@ -515,10 +577,14 @@ export class DurableExecutor {
           executionId,
           // Rebuilt per step so results written by earlier steps in this same
           // run are visible to references in this step's payload.
-          this.buildInputResolutionContext(execution)
+          this.buildInputResolutionContext(execution),
+          execution.planId,
+          execution.context ?? {}
         );
 
         if (success) {
+          this.recordBudgetUsage(execution);
+          await this.executionRepo.save(execution);
           this.emitUpdate(
             RealtimeEventType.AGENT_STEP_COMPLETED,
             execution,
@@ -599,11 +665,50 @@ export class DurableExecutor {
   // Step execution with retries
   // ---------------------------------------------------------------------------
 
+  private async preflightRemainingQuotes(
+    execution: DurableExecution,
+    remainingSteps: DurableStep[]
+  ): Promise<void> {
+    const ctx = execution.context ?? {};
+    try {
+      await validatePlanQuotesForExecution(
+        {
+          planId: execution.planId,
+          steps: remainingSteps.map((s) => ({
+            stepNumber: s.stepNumber,
+            action: s.action,
+            payload: (s.resolvedInputs ?? s.payload) as Record<string, unknown>,
+          })),
+          quote: ctx.planQuote,
+          quoteDeadline: ctx.planQuoteDeadline as number | undefined,
+          quoteExpiresAt: ctx.planQuoteExpiresAt as number | string | undefined,
+        },
+        {
+          clock: this.clock,
+          safetyBufferMs: this.quoteValidationOptions.safetyBufferMs,
+          validateQuote: this.quoteValidationOptions.validateQuote,
+        }
+      );
+    } catch (error) {
+      if (!isPlanQuoteValidationError(error)) throw error;
+      const offendingStep =
+        error.stepNumber !== undefined
+          ? remainingSteps.find((s) => s.stepNumber === error.stepNumber)
+          : remainingSteps[0];
+      if (offendingStep) {
+        await this.failInvalidQuoteStep(offendingStep, error);
+      }
+      throw error;
+    }
+  }
+
   private async executeStepWithRetries(
     step: DurableStep,
     userId: string,
     executionId: string,
-    inputContext: StepInputResolutionContext
+    inputContext: StepInputResolutionContext,
+    planId: string,
+    executionContext: Record<string, unknown> = {}
   ): Promise<boolean> {
     while (step.retryCount < step.maxRetries) {
       // Safe point: check before each attempt to avoid invoking a tool after
@@ -623,6 +728,55 @@ export class DurableExecutor {
       } catch (error) {
         if (!isStepInputResolutionError(error)) throw error;
         return this.failUnresolvedStepInputs(step, error);
+      }
+
+      // Just-in-time quote validity gate on the resolved/frozen inputs right
+      // before dispatching the side effect (catches quotes that expired during
+      // earlier steps, approval pauses, or retry backoff).
+      try {
+        if (
+          executionContext.planQuote !== undefined ||
+          executionContext.planQuoteDeadline !== undefined ||
+          executionContext.planQuoteExpiresAt !== undefined
+        ) {
+          await validatePlanQuotesForExecution(
+            {
+              planId,
+              steps: [],
+              quote: executionContext.planQuote,
+              quoteDeadline: executionContext.planQuoteDeadline as
+                | number
+                | undefined,
+              quoteExpiresAt: executionContext.planQuoteExpiresAt as
+                | number
+                | string
+                | undefined,
+            },
+            {
+              clock: this.clock,
+              safetyBufferMs: this.quoteValidationOptions.safetyBufferMs,
+            }
+          );
+        }
+
+        await validateStepQuotesForExecution(
+          {
+            stepNumber: step.stepNumber,
+            action: step.action,
+            payload: inputs,
+          },
+          planId,
+          {
+            clock: this.clock,
+            safetyBufferMs: this.quoteValidationOptions.safetyBufferMs,
+            validateQuote: this.quoteValidationOptions.validateQuote,
+            phase: "step",
+            planQuote: executionContext.planQuote,
+          }
+        );
+      } catch (error) {
+        if (!isPlanQuoteValidationError(error)) throw error;
+        return this.failInvalidQuoteStep(step, error);
       }
 
       logger.debug("Step inputs frozen", {
@@ -711,9 +865,142 @@ export class DurableExecutor {
     return false;
   }
 
+  /**
+   * Fail a step whose quote is no longer valid at the point of execution.
+   *
+   * Quote expiration/drift is deterministic — retrying an expired or drifted
+   * quote cannot make it valid — so the step is failed closed immediately
+   * without invoking the tool or consuming retry attempts.
+   */
+  private async failInvalidQuoteStep(
+    step: DurableStep,
+    error: PlanQuoteValidationError
+  ): Promise<false> {
+    step.status = StepStatus.FAILED;
+    step.error = `Invalid quote (${error.code}): ${error.message}`;
+    await this.stepRepo.save(step);
+
+    logger.error(
+      "Refusing to execute step: quote is no longer valid at execution time",
+      {
+        stepNumber: step.stepNumber,
+        action: step.action,
+        code: error.code,
+        field: error.field,
+        error: error.message,
+      }
+    );
+
+    return false;
+  }
   // ---------------------------------------------------------------------------
-  // Socket emission helper
+
   // ---------------------------------------------------------------------------
+  // Budget exhaustion guard
+  // ---------------------------------------------------------------------------
+
+  private getBudgetExhaustionReason(execution: DurableExecution): string | null {
+    const ctx = (execution.context ?? {}) as Record<string, unknown>;
+    const budget = ctx.budget as
+      | {
+          maxSteps?: number;
+          maxToolCalls?: number;
+          maxElapsedMs?: number;
+          startedAt?: string | number | Date;
+          exhausted?: boolean;
+          reason?: string;
+        }
+      | undefined;
+
+    if (!budget) return null;
+    if (budget.exhausted) {
+      return typeof budget.reason === "string" && budget.reason
+        ? budget.reason
+        : "Budget exhausted";
+    }
+
+    const completedSteps = (execution.steps ?? []).filter(
+      (s) => s.status === StepStatus.COMPLETED
+    ).length;
+    const consumed =
+      typeof ctx.budgetConsumedSteps === "number"
+        ? ctx.budgetConsumedSteps
+        : completedSteps;
+
+    const maxSteps =
+      typeof budget.maxSteps === "number"
+        ? budget.maxSteps
+        : typeof budget.maxToolCalls === "number"
+          ? budget.maxToolCalls
+          : undefined;
+
+    if (typeof maxSteps === "number" && consumed >= maxSteps) {
+      return `Budget exhausted: step limit reached (${consumed}/${maxSteps})`;
+    }
+
+    if (typeof budget.maxElapsedMs === "number" && budget.maxElapsedMs >= 0) {
+      const startedAtRaw = budget.startedAt ?? execution.createdAt;
+      const startedAt =
+        startedAtRaw instanceof Date
+          ? startedAtRaw.getTime()
+          : new Date(startedAtRaw as string | number).getTime();
+      if (!Number.isNaN(startedAt)) {
+        const elapsed = this.clock.now().getTime() - startedAt;
+        if (elapsed > budget.maxElapsedMs) {
+          return `Budget exhausted: elapsed time limit reached (${elapsed}ms/${budget.maxElapsedMs}ms)`;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  private recordBudgetUsage(execution: DurableExecution): void {
+    const ctx = (execution.context ?? {}) as Record<string, unknown>;
+    const budget = ctx.budget as { maxSteps?: number; maxToolCalls?: number } | undefined;
+    if (!budget) return;
+    const current =
+      typeof ctx.budgetConsumedSteps === "number" ? ctx.budgetConsumedSteps : 0;
+    ctx.budgetConsumedSteps = current + 1;
+    execution.context = ctx;
+  }
+
+  private async failForBudgetExhaustion(
+    execution: DurableExecution,
+    reason: string
+  ): Promise<void> {
+    const now = this.clock.now();
+    const stoppable = (execution.steps ?? []).filter(
+      (s) =>
+        s.status === StepStatus.PENDING ||
+        s.status === StepStatus.AWAITING_APPROVAL
+    );
+    if (stoppable.length > 0) {
+      for (const step of stoppable) {
+        step.status = StepStatus.CANCELLED;
+        step.cancelledAt = now;
+        step.error = step.error ?? reason;
+      }
+      await this.stepRepo.save(stoppable);
+    }
+
+    execution.status = ExecutionStatus.FAILED;
+    execution.errorMessage = reason;
+    execution.context = {
+      ...(execution.context ?? {}),
+      budgetExhausted: true,
+      budgetExhaustedAt: now.toISOString(),
+      budgetExhaustionReason: reason,
+    };
+    await this.executionRepo.save(execution);
+    this.emitUpdate(RealtimeEventType.AGENT_EXECUTION_FAILED, execution);
+
+    logger.warn("Durable execution stopped due to budget exhaustion", {
+      executionId: execution.id,
+      reason,
+      cancelledPendingSteps: stoppable.length,
+    });
+  }
 
   private emitUpdate(
     type: RealtimeEventType,

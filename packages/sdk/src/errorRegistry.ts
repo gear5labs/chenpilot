@@ -68,6 +68,26 @@ const M = SdkModule;
  * `code` fields literal types, which powers the {@link SdkErrorCode} union.
  */
 export const SDK_ERROR_DEFINITIONS = [
+  {
+    code: 'PROVIDER_TIMEOUT', module: M.CORE, category: C.TRANSPORT, recoverable: true,
+    message: 'Provider request timed out', description: 'Provider deadline elapsed; preserves provider context and cause.',
+  },
+  {
+    code: 'PROVIDER_CONNECTION_RESET', module: M.CORE, category: C.TRANSPORT, recoverable: true,
+    message: 'Provider connection reset', description: 'The remote peer reset the connection.',
+  },
+  {
+    code: 'PROVIDER_RATE_LIMITED', module: M.CORE, category: C.POLICY, recoverable: true,
+    message: 'Provider rate limited the request', description: 'HTTP 429 from a provider; retry with backoff.',
+  },
+  {
+    code: 'PROVIDER_CANCELLED', module: M.CORE, category: C.TRANSPORT, recoverable: false,
+    message: 'Provider request cancelled', description: 'The caller cancelled; never automatically retry.',
+  },
+  {
+    code: 'PROVIDER_FAILURE', module: M.CORE, category: C.TRANSPORT, recoverable: false,
+    message: 'Provider request failed', description: 'Unclassified failure; no safe retry is inferred.',
+  },
   // ── Core / transport (kept in sync with legacy errors.ts factories) ─────────
   {
     code: "TRANSPORT_ERROR",
@@ -197,6 +217,24 @@ export const SDK_ERROR_DEFINITIONS = [
     recoverable: false,
     message: "Insufficient funds",
     description: "The source account lacks the funds to execute.",
+  },
+  {
+    code: "PROVIDER_UNAVAILABLE",
+    module: M.CORE,
+    category: C.TRANSPORT,
+    recoverable: true,
+    message: "Provider unavailable",
+    description:
+      "A backing provider (Horizon, RPC, etc.) failed transiently -- a 5xx, a 429, a connection failure, or a deadline exhausted mid-retry. Safe to retry later.",
+  },
+  {
+    code: "PROVIDER_REQUEST_ERROR",
+    module: M.CORE,
+    category: C.EXECUTION,
+    recoverable: false,
+    message: "Provider rejected the request",
+    description:
+      "A provider returned a 4xx (other than 429): the request itself is the problem, not the provider's availability. Retrying unchanged will not help.",
   },
 
   // ── Agent client ────────────────────────────────────────────────────────────

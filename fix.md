@@ -1,13 +1,7 @@
-Consolidate duplicate config files: commitlint.config.js vs .ts, hardhat.config.js vs .ts, eslint.config.mjs vs .mts
-Repo Avatar
-gear5labs/chenpilot
-The repo root has both a .js and .ts version of commitlint.config, hardhat.config, and eslint.config. Having both is confusing for contributors (which one is actually loaded?) and risks the two files drifting out of sync silently.
+Problem
+Shared contact behavior needs explicit ownership and visibility boundaries between workspaces.
 
-Proposed Work
-
-Determine which file is actually loaded by each tool (Node config resolution order)
-Delete the unused duplicate, or clearly document why both exist (e.g., one is for a legacy toolchain)
-Acceptance Criteria
-
- Duplicate config pairs resolved to a single source of truth each
- CONTRIBUTING.md notes the config file convention going forward
+Acceptance criteria
+Define the supported behavior, failure cases, and compatibility requirements for this scope.
+Add focused automated tests for success, failure, and boundary conditions.
+Update the owning API, security, or operational documentation as applicable.

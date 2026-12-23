@@ -17,7 +17,7 @@ export type Network = 'public' | 'testnet' | 'futurenet' | 'standalone';
  * deadline that was previously applied globally.
  */
 export interface ProviderDeadlines {
-  /** Maximum time (ms) for the Horizon + Stellar TOML metadata fetch. */
+  /** Maximum time (ms) per Horizon or Stellar TOML HTTP hop, including its body. */
   metadataMs?: number;
   /** Maximum time (ms) for trust-signal provider calls. */
   trustMs?: number;
@@ -121,6 +121,7 @@ export interface CompatibilityMap {
 }
 
 export interface CompatibilityResult {
+  featureSupport?: Record<string, 'supported' | 'unsupported' | 'unknown'>;
   compatible: boolean;
   reasons: string[];
   warnings: string[];
@@ -128,9 +129,18 @@ export interface CompatibilityResult {
 }
 
 export interface CompatibilityContext {
+  /** Feature declarations for this context's network; absent fields are unknown. */
+  networkMetadata?: NetworkMetadata;
   network: Network;
   operation?: Operation;
   version?: string;
+  /** Versioned provider metadata, validated before evaluating compatibility. */
+  metadata?: unknown;
+}
+
+export interface NetworkMetadata {
+  network: Network;
+  features: Record<string, boolean>;
 }
 
 export type Operation = 
@@ -184,6 +194,26 @@ export interface CacheConfig {
     host: string;
     port: number;
     ttl: number;
+    protocol?: 'http' | 'https' | 'redis' | 'memcached';
+    timeoutMs?: number;
+    fetcher?: typeof fetch;
+    provider?: {
+      keys?: () => Promise<string[]>;
+      get(key: string): Promise<unknown | null>;
+      set(key: string, entry: any, ttl?: number): Promise<void>;
+      delete(key: string): Promise<void>;
+      clear(): Promise<void>;
+      size?: () => number | Promise<number>;
+    };
+    client?: {
+      keys?: () => Promise<string[]>;
+      get(key: string): Promise<unknown | null>;
+      set(key: string, entry: any, ttl?: number): Promise<void>;
+      delete(key: string): Promise<void>;
+      clear(): Promise<void>;
+      size?: () => number | Promise<number>;
+    };
+    
   };
 }
 
