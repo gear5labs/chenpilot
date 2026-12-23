@@ -132,6 +132,7 @@ fn test_transfer_super_admin() {
 #[test]
 fn test_emergency_trigger() {
     let env = Env::default();
+    env.mock_all_auths();
     let contract_id = env.register_contract(None, UnifiedAuthContract);
     let client = UnifiedAuthContractClient::new(&env, &contract_id);
 
@@ -156,6 +157,7 @@ fn test_emergency_trigger() {
 #[test]
 fn test_emergency_end() {
     let env = Env::default();
+    env.mock_all_auths();
     let contract_id = env.register_contract(None, UnifiedAuthContract);
     let client = UnifiedAuthContractClient::new(&env, &contract_id);
 
@@ -175,6 +177,67 @@ fn test_emergency_end() {
         .end_emergency();
     
     assert!(!client.is_emergency_active());
+}
+
+#[test]
+fn test_emergency_requires_authenticated_emergency_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, UnifiedAuthContract);
+    let client = UnifiedAuthContractClient::new(&env, &contract_id);
+
+    let super_admin = Address::generate(&env);
+    client.init(&super_admin);
+
+    let emergency_admin = Address::generate(&env);
+    let outsider = Address::generate(&env);
+    client.grant_role(&emergency_admin, &UnifiedRole::EmergencyAdmin);
+
+    assert!(client
+        .with_source_account(&outsider)
+        .try_trigger_emergency(&EmergencyReason::GovernanceDecision)
+        .is_err());
+    assert!(!client.is_emergency_active());
+
+    client
+        .with_source_account(&emergency_admin)
+        .trigger_emergency(&EmergencyReason::GovernanceDecision);
+    assert!(client.is_emergency_active());
+}
+
+#[test]
+fn test_emergency_state_is_not_double_triggered_or_double_ended() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, UnifiedAuthContract);
+    let client = UnifiedAuthContractClient::new(&env, &contract_id);
+
+    let super_admin = Address::generate(&env);
+    client.init(&super_admin);
+
+    let emergency_admin = Address::generate(&env);
+    client.grant_role(&emergency_admin, &UnifiedRole::EmergencyAdmin);
+
+    assert!(client
+        .with_source_account(&emergency_admin)
+        .try_end_emergency()
+        .is_err());
+
+    client
+        .with_source_account(&emergency_admin)
+        .trigger_emergency(&EmergencyReason::ExploitDetected);
+    assert!(client
+        .with_source_account(&emergency_admin)
+        .try_trigger_emergency(&EmergencyReason::GovernanceDecision)
+        .is_err());
+
+    client
+        .with_source_account(&emergency_admin)
+        .end_emergency();
+    assert!(client
+        .with_source_account(&emergency_admin)
+        .try_end_emergency()
+        .is_err());
 }
 
 #[test]

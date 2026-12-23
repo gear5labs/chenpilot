@@ -1,5 +1,25 @@
 #![no_std]
 use soroban_sdk::{contract, contractimpl, contracttype, symbol_short, Env, Address, BytesN, Vec, Map};
+use contract_failure::{fail, FailureReason};
+
+//! # UnifiedAuth contract
+//!
+//! `UnifiedAuth` is the account-role authority for the Soroban contract suite.
+//! It has a deliberately small principal model:
+//!
+//! * **SuperAdmin**: the account stored during bootstrap. It is the only
+//!   principal that can grant/revoke roles and register/unregister contracts.
+//! * **Role principal**: any account or contract address in `HasRole(Address,
+//!   UnifiedRole)`. The principal must authenticate itself to entry points that
+//!   mutate state; `has_role` and `require_role` are storage/guard operations.
+//! * **Registered contract**: metadata maintained by the SuperAdmin. Presence
+//!   in the registry is not, by itself, a grant of authority.
+//!
+//! Reads (`has_role`, `is_contract_registered`, and the emergency/status
+//! queries) do not require authentication. Mutating entry points authenticate
+//! the relevant principal. Unknown or missing roles deny with
+//! `FailureReason::Unauthorized`; lifecycle and state failures use the same
+//! stable shared failure codes.
 
 // ─── Roles ─────────────────────────────────────────────────────────────────────
 
@@ -159,7 +179,7 @@ impl UnifiedAuthContract {
     /// Initialize the contract with a super admin
     pub fn init(env: Env, super_admin: Address) {
         if env.storage().instance().has(&DataKey::SuperAdmin) {
-            panic!("already initialized");
+            fail(&env, FailureReason::AlreadyInitialized);
         }
         env.storage().instance().set(&DataKey::SuperAdmin, &super_admin);
 
@@ -229,7 +249,7 @@ impl UnifiedAuthContract {
     /// Require that an address holds a given role, panic otherwise
     pub fn require_role(env: Env, addr: Address, role: UnifiedRole) {
         if !Self::has_role(env.clone(), addr.clone(), role.clone()) {
-            panic!("unauthorized: missing role {:?}", role);
+            fail(&env, FailureReason::Unauthorized);
         }
     }
 
@@ -255,8 +275,12 @@ impl UnifiedAuthContract {
 
     /// Trigger emergency mode. Only EmergencyAdmin can call this.
     pub fn trigger_emergency(env: Env, reason: EmergencyReason) {
-        let caller = env.current_contract_address();
+        let caller = env.invoker();
+        caller.require_auth();
         Self::require_role(env.clone(), caller.clone(), UnifiedRole::EmergencyAdmin);
+        if Self::is_emergency_active(env.clone()) {
+            fail(&env, FailureReason::EmergencyMode);
+        }
 
         let state = EmergencyState {
             is_emergency: true,
@@ -280,8 +304,12 @@ impl UnifiedAuthContract {
 
     /// End emergency mode. Only EmergencyAdmin can call this.
     pub fn end_emergency(env: Env) {
-        let caller = env.current_contract_address();
+        let caller = env.invoker();
+        caller.require_auth();
         Self::require_role(env.clone(), caller.clone(), UnifiedRole::EmergencyAdmin);
+        if !Self::is_emergency_active(env.clone()) {
+            fail(&env, FailureReason::NotInEmergencyMode);
+        }
 
         env.storage().instance().remove(&DataKey::EmergencyState);
 
@@ -381,7 +409,7 @@ impl UnifiedAuthContract {
         env.storage()
             .instance()
             .get(&DataKey::SuperAdmin)
-            .expect("not initialized")
+            .unwrap_or_else(|| fail(env, FailureReason::NotInitialized))
     }
 }
 

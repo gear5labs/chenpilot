@@ -1,5 +1,18 @@
 #![no_std]
-use soroban_sdk::{contract, contractimpl, contracttype, symbol_short, Env, Address, BytesN, Vec, Map, token};
+use soroban_sdk::{
+    contract, contractclient, contractimpl, contracttype, symbol_short, Address, BytesN, Env, Map,
+    Vec,
+};
+use contract_failure::{fail, FailureReason};
+
+//! # Strategy execution threat boundary
+//!
+//! This contract separates authority for strategy administration, oracle
+//! health updates, emergency recovery, and ordinary strategy operations.
+//! Entry points that mutate state authenticate `env.invoker()` and, after
+//! auth migration is complete, verify that address against UnifiedAuth.
+//! Registration and allocation remain fail-closed if configuration or
+//! authorization is unavailable.
 
 // ─── Risk Levels ─────────────────────────────────────────────────────────────
 
@@ -48,6 +61,28 @@ pub enum HealthStatus {
     Compromised,
 }
 
+/// Unified role variants used by this contract. Variant order must remain
+/// aligned with `unified_auth::UnifiedRole`.
+#[contracttype]
+#[derive(Clone, PartialEq)]
+pub enum UnifiedRole {
+    SuperAdmin,
+    EmergencyAdmin,
+    VaultAdmin,
+    UpgradeAdmin,
+    StrategyAdmin,
+    RoleAdmin,
+    OracleProvider,
+    AgentOperator,
+    StrategyOperator,
+}
+
+#[contractclient(name = "UnifiedAuthClient")]
+pub trait UnifiedAuthInterface {
+    fn has_role(env: Env, addr: Address, role: UnifiedRole) -> bool;
+    fn is_emergency_active(env: Env) -> bool;
+}
+
 #[contracttype]
 #[derive(Clone)]
 pub struct StrategyHealth {
@@ -89,12 +124,14 @@ pub struct RiskLimits {
 pub enum DataKey {
     Admin,
     UnifiedAuth,
+    AuthMigrationComplete,
     StrategyMetadata(BytesN<32>),
     AllocationLimits,
     RiskLimits,
     StrategyAllocation(BytesN<32>),
     TotalStrategyAllocation,
     WithdrawalRequest(Address),
+    UserStrategyAllocation(Address, BytesN<32>),
     StrategyHealth(BytesN<32>),
     DisabledStrategy(BytesN<32>),
     ActiveStrategies,
@@ -203,10 +240,11 @@ impl StrategyBoundaryContract {
 
     pub fn init(env: Env, admin: Address, unified_auth: Address) {
         if env.storage().instance().has(&DataKey::Admin) {
-            panic!("already initialized");
+            fail(&env, FailureReason::AlreadyInitialized);
         }
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::UnifiedAuth, &unified_auth);
+        env.storage().instance().set(&DataKey::AuthMigrationComplete, &false);
 
         // Set default allocation limits
         let default_limits = AllocationLimits {
@@ -252,7 +290,7 @@ impl StrategyBoundaryContract {
 
         // Validate audit report is current
         if env.ledger().timestamp() > metadata.audit_expiry {
-            panic!("Audit report expired");
+            fail(&env, FailureReason::AuditReportExpired);
         }
 
         // Verify auditor signature (simplified - in production, verify against known auditors)
@@ -263,7 +301,7 @@ impl StrategyBoundaryContract {
             .get(&DataKey::AuthorizedStrategies)
             .unwrap_or(Vec::new(&env));
         if !authorized.contains(&metadata.strategy_address) {
-            panic!("Strategy address is not authorized");
+            fail(&env, FailureReason::AgentNotAuthorized);
         }
 
         // Store strategy metadata
@@ -286,7 +324,7 @@ impl StrategyBoundaryContract {
             EvtStrategyRegistered {
                 version: 1,
                 ledger: env.ledger().sequence(),
-                actor: env.current_contract_address(),
+                actor: env.invoker(),
                 strategy_id: metadata.strategy_id,
                 risk_level: metadata.risk_level,
             },
@@ -299,7 +337,7 @@ impl StrategyBoundaryContract {
         // Check strategy exists
         let metadata: StrategyMetadata = env.storage().instance()
             .get(&DataKey::StrategyMetadata(strategy_id.clone()))
-            .expect("Strategy not found");
+            .unwrap_or_else(|| fail(&env, FailureReason::NotFound));
 
         // Mark as disabled
         env.storage().instance().set(&DataKey::DisabledStrategy(strategy_id.clone()), &true);
@@ -309,7 +347,7 @@ impl StrategyBoundaryContract {
             EvtStrategyDisabled {
                 version: 1,
                 ledger: env.ledger().sequence(),
-                actor: env.current_contract_address(),
+                actor: env.invoker(),
                 strategy_id,
             },
         );
@@ -339,39 +377,55 @@ impl StrategyBoundaryContract {
         strategy_id: BytesN<32>,
         amount: i128
     ) {
+        let caller = env.invoker();
+        caller.require_auth();
+        if amount <= 0 {
+            fail(&env, FailureReason::AmountNotPositive);
+        }
+        Self::check_strategy_operator(&env);
+
         // Check strategy is not disabled
         if Self::is_strategy_disabled(env.clone(), strategy_id.clone()) {
-            panic!("Strategy is disabled");
+            fail(&env, FailureReason::StrategyDisabled);
         }
 
         // Get strategy metadata
         let metadata: StrategyMetadata = env.storage().instance()
             .get(&DataKey::StrategyMetadata(strategy_id.clone()))
-            .expect("Strategy not found");
+            .unwrap_or_else(|| fail(&env, FailureReason::NotFound));
 
         // Check allocation limits
         let limits = Self::get_allocation_limits(&env);
         let current_total = Self::get_total_allocation(&env);
         let current_strategy = Self::get_strategy_allocation(&env, strategy_id.clone());
 
-        if current_total + amount > limits.max_total_allocation {
-            panic!("Exceeds maximum total allocation");
+        let next_total = current_total
+            .checked_add(amount)
+            .unwrap_or_else(|| fail(&env, FailureReason::ArithmeticError));
+        if next_total > limits.max_total_allocation {
+            fail(&env, FailureReason::MaxTotalAllocationExceeded);
         }
 
-        if current_strategy + amount > limits.max_per_strategy {
-            panic!("Exceeds maximum per-strategy allocation");
+        let next_strategy = current_strategy
+            .checked_add(amount)
+            .unwrap_or_else(|| fail(&env, FailureReason::ArithmeticError));
+        if next_strategy > limits.max_per_strategy {
+            fail(&env, FailureReason::MaxPerStrategyAllocationExceeded);
         }
 
         // Check diversification
         let active_strategies = Self::get_active_strategies(&env);
         if active_strategies.len() < limits.min_diversification as usize {
-            panic!("Insufficient diversification");
+            fail(&env, FailureReason::InsufficientDiversification);
         }
 
         // Check concentration
-        let concentration = ((current_strategy + amount) * 10000) / (current_total + amount);
+        let numerator = next_strategy
+            .checked_mul(10000)
+            .unwrap_or_else(|| fail(&env, FailureReason::ArithmeticError));
+        let concentration = numerator / next_total;
         if concentration > limits.max_concentration {
-            panic!("Exceeds maximum concentration");
+            fail(&env, FailureReason::MaxConcentrationExceeded);
         }
 
         // Execute allocation (in production, this would call the strategy contract)
@@ -387,13 +441,18 @@ impl StrategyBoundaryContract {
             &DataKey::TotalStrategyAllocation,
             &(current_total + amount)
         );
+        let user_alloc = Self::get_user_allocation(&env, caller.clone(), strategy_id.clone());
+        env.storage().persistent().set(
+            &DataKey::UserStrategyAllocation(caller, strategy_id.clone()),
+            &(user_alloc + amount)
+        );
 
         env.events().publish(
             (EVT_ALLOCATION,),
             EvtAllocation {
                 version: 1,
                 ledger: env.ledger().sequence(),
-                actor: env.current_contract_address(),
+                actor: env.invoker(),
                 strategy_id,
                 amount,
             },
@@ -407,17 +466,21 @@ impl StrategyBoundaryContract {
         strategy_id: BytesN<32>,
         amount: i128
     ) {
-        let user = env.current_contract_address();
+        let user = env.invoker();
+        user.require_auth();
+        if amount <= 0 {
+            fail(&env, FailureReason::AmountNotPositive);
+        }
 
         // Get strategy metadata
         let metadata: StrategyMetadata = env.storage().instance()
             .get(&DataKey::StrategyMetadata(strategy_id.clone()))
-            .expect("Strategy not found");
+            .unwrap_or_else(|| fail(&env, FailureReason::NotFound));
 
         // Check user has allocation
         let user_alloc = Self::get_user_allocation(&env, user.clone(), strategy_id.clone());
         if user_alloc < amount {
-            panic!("Insufficient allocation");
+            fail(&env, FailureReason::InsufficientAllocation);
         }
 
         // Calculate eligibility time
@@ -451,15 +514,16 @@ impl StrategyBoundaryContract {
     }
 
     pub fn complete_strategy_withdrawal(env: Env) {
-        let user = env.current_contract_address();
+        let user = env.invoker();
+        user.require_auth();
 
         let request: WithdrawalRequest = env.storage().persistent()
             .get(&DataKey::WithdrawalRequest(user.clone()))
-            .expect("No pending withdrawal");
+            .unwrap_or_else(|| fail(&env, FailureReason::InvalidState));
 
         // Check eligibility
         if env.ledger().timestamp() < request.eligible_at {
-            panic!("Withdrawal not yet eligible");
+            fail(&env, FailureReason::WithdrawalNotYetEligible);
         }
 
         // Remove request before transfer (re-entrancy guard)
@@ -484,6 +548,15 @@ impl StrategyBoundaryContract {
             &DataKey::TotalStrategyAllocation,
             &(current_total - request.amount)
         );
+        let user_alloc = Self::get_user_allocation(
+            &env,
+            user.clone(),
+            request.strategy_id.clone(),
+        );
+        env.storage().persistent().set(
+            &DataKey::UserStrategyAllocation(user.clone(), request.strategy_id.clone()),
+            &(user_alloc - request.amount)
+        );
 
         env.events().publish(
             (EVT_WITHDRAWAL_COMP,),
@@ -504,13 +577,13 @@ impl StrategyBoundaryContract {
 
         // Check emergency mode is active
         if !Self::is_emergency_active(&env) {
-            panic!("Not in emergency mode");
+            fail(&env, FailureReason::NotInEmergencyMode);
         }
 
         // Get current allocation
         let allocation = Self::get_strategy_allocation(&env, strategy_id.clone());
         if allocation == 0 {
-            panic!("No allocation to withdraw");
+            fail(&env, FailureReason::NoAllocationToWithdraw);
         }
 
         // Force withdraw from strategy
@@ -526,7 +599,7 @@ impl StrategyBoundaryContract {
             EvtEmergencyWithdrawal {
                 version: 1,
                 ledger: env.ledger().sequence(),
-                actor: env.current_contract_address(),
+                actor: env.invoker(),
                 strategy_id,
                 amount: allocation,
             },
@@ -546,7 +619,10 @@ impl StrategyBoundaryContract {
 
         // Auto-disable if critical
         if health.health_status == HealthStatus::Critical || health.health_status == HealthStatus::Compromised {
-            Self::disable_strategy(env, health.strategy_id.clone());
+            env.storage().instance().set(
+                &DataKey::DisabledStrategy(health.strategy_id.clone()),
+                &true,
+            );
         }
 
         env.events().publish(
@@ -554,7 +630,7 @@ impl StrategyBoundaryContract {
             EvtHealthUpdated {
                 version: 1,
                 ledger: env.ledger().sequence(),
-                actor: env.current_contract_address(),
+                actor: env.invoker(),
                 strategy_id: health.strategy_id,
                 health_status: health.health_status,
             },
@@ -571,6 +647,21 @@ impl StrategyBoundaryContract {
     pub fn set_risk_limits(env: Env, limits: RiskLimits) {
         Self::check_strategy_admin(&env);
         env.storage().instance().set(&DataKey::RiskLimits, &limits);
+    }
+
+    /// One-way migration: before completion, the legacy admin remains the
+    /// trust anchor. After completion, privileged calls require the matching
+    /// role in the configured UnifiedAuth deployment.
+    pub fn complete_auth_migration(env: Env) {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .unwrap_or_else(|| fail(&env, FailureReason::NotInitialized));
+        admin.require_auth();
+        env.storage()
+            .instance()
+            .set(&DataKey::AuthMigrationComplete, &true);
     }
 
     // ─── Queries ───────────────────────────────────────────────────────────
@@ -594,25 +685,64 @@ impl StrategyBoundaryContract {
     // ─── Private Helpers ───────────────────────────────────────────────────
 
     fn check_strategy_admin(env: &Env) {
-        let unified_auth: Address = env.storage().instance().get(&DataKey::UnifiedAuth).unwrap();
-        // In production, this would call UnifiedAuth contract
-        // For now, check local admin
-        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
-        admin.require_auth();
+        let principal = env.invoker();
+        principal.require_auth();
+        Self::require_role(env, &principal, UnifiedRole::StrategyAdmin);
     }
 
     fn check_emergency_admin(env: &Env) {
-        let unified_auth: Address = env.storage().instance().get(&DataKey::UnifiedAuth).unwrap();
-        // In production, call UnifiedAuth::require_role(UnifiedRole::EmergencyAdmin)
-        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
-        admin.require_auth();
+        let principal = env.invoker();
+        principal.require_auth();
+        Self::require_role(env, &principal, UnifiedRole::EmergencyAdmin);
     }
 
     fn check_oracle_provider(env: &Env) {
-        let unified_auth: Address = env.storage().instance().get(&DataKey::UnifiedAuth).unwrap();
-        // In production, call UnifiedAuth::require_role(UnifiedRole::OracleProvider)
-        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
-        admin.require_auth();
+        let principal = env.invoker();
+        principal.require_auth();
+        Self::require_role(env, &principal, UnifiedRole::OracleProvider);
+    }
+
+    fn check_strategy_operator(env: &Env) {
+        let principal = env.invoker();
+        principal.require_auth();
+        Self::require_roles(env, &principal, &[
+            UnifiedRole::StrategyOperator,
+            UnifiedRole::StrategyAdmin,
+            UnifiedRole::VaultAdmin,
+        ]);
+    }
+
+    fn require_role(env: &Env, principal: &Address, role: UnifiedRole) {
+        Self::require_roles(env, principal, &[role]);
+    }
+
+    fn require_roles(env: &Env, principal: &Address, roles: &[UnifiedRole]) {
+        let migrated: bool = env
+            .storage()
+            .instance()
+            .get(&DataKey::AuthMigrationComplete)
+            .unwrap_or(false);
+        if !migrated {
+            let admin: Address = env
+                .storage()
+                .instance()
+                .get(&DataKey::Admin)
+                .unwrap_or_else(|| fail(env, FailureReason::NotInitialized));
+            if principal != &admin {
+                fail(env, FailureReason::Unauthorized);
+            }
+            return;
+        }
+
+        let auth: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::UnifiedAuth)
+            .unwrap_or_else(|| fail(env, FailureReason::UnifiedAuthNotConfigured));
+        let client = UnifiedAuthClient::new(env, &auth);
+        if !roles.iter().any(|role| client.has_role(principal, role.clone())) {
+            fail(env, FailureReason::Unauthorized);
+        }
     }
 
     fn verify_audit_signature(env: &Env, metadata: &StrategyMetadata, signature: BytesN<64>) {
@@ -648,9 +778,10 @@ impl StrategyBoundaryContract {
     }
 
     fn get_user_allocation(env: &Env, user: Address, strategy_id: BytesN<32>) -> i128 {
-        // In production, this would track per-user allocations
-        // For now, return a placeholder
-        0
+        env.storage()
+            .persistent()
+            .get(&DataKey::UserStrategyAllocation(user, strategy_id))
+            .unwrap_or(0)
     }
 
     fn get_active_strategies(env: &Env) -> Vec<BytesN<32>> {
@@ -658,8 +789,20 @@ impl StrategyBoundaryContract {
     }
 
     fn is_emergency_active(env: &Env) -> bool {
-        // In production, call UnifiedAuth::is_emergency_active()
-        false
+        let migrated: bool = env
+            .storage()
+            .instance()
+            .get(&DataKey::AuthMigrationComplete)
+            .unwrap_or(false);
+        if !migrated {
+            return false;
+        }
+        let auth: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::UnifiedAuth)
+            .unwrap_or_else(|| fail(env, FailureReason::UnifiedAuthNotConfigured));
+        UnifiedAuthClient::new(env, &auth).is_emergency_active()
     }
 }
 
