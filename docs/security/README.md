@@ -57,6 +57,26 @@ Rules:
 - Financial operations given approval evidence are refused if the approval's economic inputs changed (`approval_invalidated`).
 - Every denial is audited with reason, channel, resource and `policyVersion`.
 
+### UnifiedAuth Soroban contract
+
+The Soroban `UnifiedAuth` contract has the following trust boundaries:
+
+- The stored `SuperAdmin` grants/revokes roles and manages contract
+  registrations.
+- Role principals are explicit `Address -> UnifiedRole` mappings. Mutating
+  entry points require authentication for the caller principal; read methods
+  do not infer identity.
+- Emergency operations require an authenticated invoker with
+  `EmergencyAdmin`, not merely the contract's own address.
+- Registration does not confer authorization. A registered contract address
+  must still have the role required by the operation.
+
+The contract fails closed for missing roles and unauthenticated privileged
+calls. Lifecycle and state boundary failures are stable
+`contract_failure::FailureReason` values. The full principal, trust, denial,
+and compatibility contract is documented in
+[`contracts/unified_auth/README.md`](../../contracts/unified_auth/README.md).
+
 ### Privilege graph
 
 `docs/security/privilege-graph.json` is generated from the catalog with

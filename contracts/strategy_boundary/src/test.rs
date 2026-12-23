@@ -1,12 +1,14 @@
 #![cfg(test)]
 
 use soroban_sdk::{symbol_short, Address, Env, BytesN};
+use soroban_sdk::testutils::{Address as _, Ledger as _};
 
 use super::{StrategyBoundaryContract, DataKey, RiskLevel, StrategyMetadata, AllocationLimits, RiskLimits, HealthStatus, StrategyHealth, WithdrawalRequest};
 
 #[test]
 fn test_initialization() {
     let env = Env::default();
+    env.mock_all_auths();
     let contract_id = env.register_contract(None, StrategyBoundaryContract);
     let client = StrategyBoundaryClient::new(&env, &contract_id);
 
@@ -24,6 +26,7 @@ fn test_initialization() {
 #[test]
 fn test_register_strategy() {
     let env = Env::default();
+    env.mock_all_auths();
     let contract_id = env.register_contract(None, StrategyBoundaryContract);
     let client = StrategyBoundaryClient::new(&env, &contract_id);
 
@@ -57,6 +60,7 @@ fn test_register_strategy() {
 #[test]
 fn test_register_strategy_expired_audit() {
     let env = Env::default();
+    env.mock_all_auths();
     let contract_id = env.register_contract(None, StrategyBoundaryContract);
     let client = StrategyBoundaryClient::new(&env, &contract_id);
 
@@ -89,6 +93,7 @@ fn test_register_strategy_expired_audit() {
 #[test]
 fn test_disable_strategy() {
     let env = Env::default();
+    env.mock_all_auths();
     let contract_id = env.register_contract(None, StrategyBoundaryContract);
     let client = StrategyBoundaryClient::new(&env, &contract_id);
 
@@ -121,6 +126,7 @@ fn test_disable_strategy() {
 #[test]
 fn test_allocation_limits() {
     let env = Env::default();
+    env.mock_all_auths();
     let contract_id = env.register_contract(None, StrategyBoundaryContract);
     let client = StrategyBoundaryClient::new(&env, &contract_id);
 
@@ -155,6 +161,7 @@ fn test_allocation_limits() {
 #[test]
 fn test_diversification_requirement() {
     let env = Env::default();
+    env.mock_all_auths();
     let contract_id = env.register_contract(None, StrategyBoundaryContract);
     let client = StrategyBoundaryClient::new(&env, &contract_id);
 
@@ -189,6 +196,7 @@ fn test_diversification_requirement() {
 #[test]
 fn test_withdrawal_request() {
     let env = Env::default();
+    env.mock_all_auths();
     let contract_id = env.register_contract(None, StrategyBoundaryContract);
     let client = StrategyBoundaryClient::new(&env, &contract_id);
 
@@ -223,6 +231,7 @@ fn test_withdrawal_request() {
 #[test]
 fn test_health_update_auto_disable() {
     let env = Env::default();
+    env.mock_all_auths();
     let contract_id = env.register_contract(None, StrategyBoundaryContract);
     let client = StrategyBoundaryClient::new(&env, &contract_id);
 
@@ -268,6 +277,7 @@ fn test_health_update_auto_disable() {
 #[test]
 fn test_custom_allocation_limits() {
     let env = Env::default();
+    env.mock_all_auths();
     let contract_id = env.register_contract(None, StrategyBoundaryContract);
     let client = StrategyBoundaryClient::new(&env, &contract_id);
 
@@ -292,6 +302,7 @@ fn test_custom_allocation_limits() {
 #[test]
 fn test_custom_risk_limits() {
     let env = Env::default();
+    env.mock_all_auths();
     let contract_id = env.register_contract(None, StrategyBoundaryContract);
     let client = StrategyBoundaryClient::new(&env, &contract_id);
 
@@ -310,4 +321,87 @@ fn test_custom_risk_limits() {
 
     let retrieved = client.get_risk_limits();
     assert_eq!(retrieved.max_smart_contract_exposure, 300_000_000);
+}
+
+#[test]
+fn test_non_admin_cannot_register_or_complete_migration() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, StrategyBoundaryContract);
+    let client = StrategyBoundaryClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let outsider = Address::generate(&env);
+    client.init(&admin, &Address::generate(&env));
+
+    let metadata = StrategyMetadata {
+        strategy_id: BytesN::from_array(&env, &[8u8; 32]),
+        strategy_address: Address::generate(&env),
+        risk_level: RiskLevel::Low,
+        max_allocation: 10_000,
+        min_liquidity: 1_000,
+        withdrawal_delay: 7200,
+        audit_report: BytesN::from_array(&env, &[9u8; 32]),
+        audit_expiry: env.ledger().timestamp() + 100,
+    };
+
+    assert!(client
+        .with_source_account(&outsider)
+        .try_register_strategy(&metadata, &BytesN::from_array(&env, &[0u8; 64]))
+        .is_err());
+    assert!(client
+        .with_source_account(&outsider)
+        .try_complete_auth_migration()
+        .is_err());
+}
+
+#[test]
+fn test_allocation_rejects_zero_and_negative_amount_at_boundary() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, StrategyBoundaryContract);
+    let client = StrategyBoundaryClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    client.init(&admin, &Address::generate(&env));
+
+    let strategy_id = BytesN::from_array(&env, &[10u8; 32]);
+    assert!(client.try_allocate_to_strategy(&strategy_id, &0).is_err());
+    assert!(client.try_allocate_to_strategy(&strategy_id, &-1).is_err());
+}
+
+#[test]
+fn test_withdrawal_is_rejected_before_exact_eligibility_timestamp() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_timestamp(100);
+    let contract_id = env.register_contract(None, StrategyBoundaryContract);
+    let client = StrategyBoundaryClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    client.init(&admin, &Address::generate(&env));
+
+    let user = Address::generate(&env);
+    let strategy_id = BytesN::from_array(&env, &[11u8; 32]);
+    env.as_contract(&contract_id, || {
+        env.storage().persistent().set(
+            &DataKey::WithdrawalRequest(user.clone()),
+            &WithdrawalRequest {
+                user: user.clone(),
+                strategy_id: strategy_id.clone(),
+                amount: 25,
+                requested_at: 100,
+                eligible_at: 200,
+            },
+        );
+    });
+
+    assert!(client
+        .with_source_account(&user)
+        .try_complete_strategy_withdrawal()
+        .is_err());
+
+    env.ledger().set_timestamp(200);
+    assert!(!client
+        .with_source_account(&user)
+        .try_complete_strategy_withdrawal()
+        .is_err());
 }

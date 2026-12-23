@@ -1,5 +1,33 @@
 # Contract-to-Contract Strategy Execution Boundary: Vault-Managed Capital
 
+## Standard threat boundary
+
+`strategy_boundary` treats the strategy address and strategy implementation as
+untrusted. Only explicitly authenticated principals are allowed to mutate
+boundary state:
+
+- `Admin` / `StrategyAdmin`: register and disable strategies and change risk
+  limits.
+- `StrategyOperator`, `StrategyAdmin`, or `VaultAdmin`: allocate capital.
+- `OracleProvider`: publish health and trigger critical/compromised disablement.
+- `EmergencyAdmin`: force withdrawal only while UnifiedAuth reports emergency
+  mode.
+- Invoking address: own withdrawal requests and completion.
+
+Before `complete_auth_migration`, the stored Admin remains the compatibility
+trust anchor. After migration, role checks use the configured UnifiedAuth
+deployment and fail closed if it is unavailable or returns no role.
+
+Allocation is positive-only and constrained by total allocation,
+per-strategy allocation, diversification, and concentration. Withdrawal
+completion uses the authenticated invoker and its exact eligible timestamp.
+Missing metadata, unauthorized callers, invalid amounts, disabled strategies,
+inactive emergency state, and unavailable authorization are failures, not
+silent denials or defaults.
+
+The implementation contract is
+[`contracts/strategy_boundary/README.md`](../contracts/strategy_boundary/README.md).
+
 ## Current Strategy Architecture
 
 ### Existing Components
