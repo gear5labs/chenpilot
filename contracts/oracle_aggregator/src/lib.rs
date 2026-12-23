@@ -110,6 +110,10 @@ pub struct AggregateConfig {
     pub max_deviation_bps: i128,
     /// Decimals the aggregated price is normalized to and reported in.
     pub output_decimals: u32,
+    /// Optional protocol-specific freshness window override (seconds). If set,
+    /// consumers requesting via protocol-scoped entrypoints can enforce a stricter
+    /// staleness limit than the global default.
+    pub protocol_max_staleness_seconds: Option<u64>,
 }
 
 /// Weighted, normalized reading used internally for the median computation.

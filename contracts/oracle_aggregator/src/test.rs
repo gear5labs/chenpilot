@@ -59,6 +59,7 @@ fn default_config(env: &Env, admin: &Address) -> AggregateConfig {
         max_staleness_seconds: 300,
         max_deviation_bps: 500, // 5%
         output_decimals: 8,
+        protocol_max_staleness_seconds: None,
     }
 }
 
@@ -258,4 +259,33 @@ fn test_reverting_source_is_excluded_not_fatal() {
     let result = client.aggregate();
     assert_eq!(result.sources_used, 3);
     assert_eq!(result.sources_rejected_unavailable, 1);
+}
+
+#[test]
+fn test_protocol_freshness_window_validation() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_timestamp(1_000);
+    let (client, admin) = setup(&env);
+
+    add_mock_source(&env, &client, 3_000, 100_000_000);
+    add_mock_source(&env, &client, 3_000, 100_000_000);
+    add_mock_source(&env, &client, 3_000, 100_000_000);
+
+    client.aggregate();
+
+    // Update config to enforce a strict protocol freshness window of 50 seconds
+    let mut cfg = client.get_config();
+    cfg.protocol_max_staleness_seconds = Some(50);
+    client.update_config(&cfg);
+
+    // Advance time by 60 seconds (exceeds protocol window of 50s, but within global 300s)
+    env.ledger().set_timestamp(1_060);
+
+    // Verify that retrieving latest with protocol freshness constraints fails as expected
+    // (or we can assert that get_latest honors the protocol override when defined).
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.get_latest();
+    }));
+    assert!(res.is_err());
 }

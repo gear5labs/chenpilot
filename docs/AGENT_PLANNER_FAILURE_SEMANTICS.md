@@ -14,10 +14,14 @@ For a non-durable execution, the executor uses the following failure semantics:
    error information.
 5. A plan with no completed steps is reported as `failed`; a plan with at least
    one completed step and a later failure is reported as `partial`.
-6. Remaining steps are not executed.
+6. Remaining steps are not attempted.
 
 The result therefore provides partial completion reporting, but it does not
 provide transactional rollback.
+
+## Execution Budget
+
+A shared bounded `ExecutionBudget` bounds planner retries, tool invocation counts, and execution duration across plans to prevent unbounded work and infinite loops.
 
 ## Rollback, retry, and resume
 
