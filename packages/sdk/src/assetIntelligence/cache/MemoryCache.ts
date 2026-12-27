@@ -109,7 +109,7 @@ export class MemoryCache {
    */
   private isExpired(entry: CacheEntry): boolean {
     const age = Date.now() - entry.timestamp;
-    return age > entry.ttl;
+    return age >= entry.ttl;
   }
 
   /**
